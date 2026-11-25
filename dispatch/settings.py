@@ -44,6 +44,12 @@ KEY_REPORTS_DIR = "reports_dir"            # where the analysis app exports PDFs
 KEY_IDENTIFIED_DIR = "identified_dir"      # where stamped batches are written
 KEY_LEDGER_PATH = "ledger_path"            # the append-only JSONL ledger
 KEY_SIZE_CAP_MB = "size_cap_mb"            # per-part-folder cap on raw file bytes
+# The hand-off list shared with the analysis app (see handoff/). Folders: the
+# lab writes exported_by_lab.jsonl into the first, this app writes
+# sent_by_sri.jsonl into the second. Both optional -- left blank, the app
+# works exactly as before.
+KEY_LAB_LIST_DIR = "handoff_lab_list_dir"
+KEY_SRI_LIST_DIR = "handoff_sri_list_dir"
 
 # Keys an earlier version saved for its email step (the To list, its domain
 # guard, the subject template). Sending is manual now and these are dropped
@@ -60,10 +66,15 @@ DEFAULTS: dict = {
     KEY_IDENTIFIED_DIR: "",
     KEY_LEDGER_PATH: "",
     KEY_SIZE_CAP_MB: 20,
+    KEY_LAB_LIST_DIR: "",
+    KEY_SRI_LIST_DIR: "",
 }
 
 # Keys whose value is a filesystem path (validated as such by the GUI).
-PATH_KEYS = (KEY_ROSTER_PATH, KEY_REPORTS_DIR, KEY_IDENTIFIED_DIR, KEY_LEDGER_PATH)
+PATH_KEYS = (
+    KEY_ROSTER_PATH, KEY_REPORTS_DIR, KEY_IDENTIFIED_DIR, KEY_LEDGER_PATH,
+    KEY_LAB_LIST_DIR, KEY_SRI_LIST_DIR,
+)
 
 
 def _read() -> dict:
@@ -146,6 +157,24 @@ def sync_source_conflicts(folder: str | Path, sync_pairs: list) -> list[str]:
         if source and _is_within(target, Path(source)):
             hits.append(str(source))
     return hits
+
+
+def shared_folder_conflicts(folder: str | Path, reports_dir: str, list_dirs: list[str]) -> list[str]:
+    """The hand-off folders that would expose an identified PDF written to *folder*.
+
+    The reports folder and the two list folders are synced to the lab's
+    computers, and so is the folder holding the lists (the hand-off root). A
+    stamped report carries a name and an MRN, so the identified folder may sit
+    inside none of them.
+    """
+    if not str(folder).strip():
+        return []
+    target = Path(folder)
+    shared = [Path(reports_dir)] if str(reports_dir).strip() else []
+    for list_dir in list_dirs:
+        if str(list_dir).strip():
+            shared += [Path(list_dir), Path(list_dir).parent]
+    return sorted({str(root) for root in shared if _is_within(target, root)})
 
 
 def analysis_app_sync_pairs() -> list:

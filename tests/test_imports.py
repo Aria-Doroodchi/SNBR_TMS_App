@@ -64,6 +64,7 @@ def test_the_module_list_is_not_empty_or_truncated():
         "emailing.pdf_letterhead", "core.user_settings", "back_up_sync.file_sync",
         "dispatch_main", "dispatch.ledger", "dispatch_gui.app",
         "clinical_main", "clinical.directory", "clinical.export", "clinical_gui.app",
+        "handoff.visit_list", "handoff.visits", "dispatch.handoff_link",
     ):
         assert expected in APP_MODULES, f"{expected} missing from the module list"
 
@@ -108,7 +109,7 @@ def test_optional_dependencies_are_not_imported_at_module_scope(module_name, att
 
 BACKEND_PACKAGES = (
     "parser", "processing", "reports", "emailing", "back_up_sync", "core",
-    "dispatch", "clinical",
+    "dispatch", "clinical", "handoff",
 )
 
 
@@ -150,3 +151,25 @@ def test_the_backend_never_imports_the_gui():
         f"importing only backend modules pulled in gui/: {leaked}. The backend "
         f"must run headless from the command line."
     )
+
+
+def test_the_shared_hand_off_list_needs_only_the_standard_library():
+    """The dispatch app bundles handoff.visit_list; it must not drag pandas in.
+
+    handoff.visits is the analysis side's half and may use pandas; the list
+    itself is deliberately standard-library only.
+    """
+    import json
+    import subprocess
+
+    program = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(APP_ROOT)!r})\n"
+        "import handoff.visit_list\n"
+        "print(json.dumps(sorted(m for m in ('pandas', 'numpy', 'matplotlib') if m in sys.modules)))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, cwd=str(APP_ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == []

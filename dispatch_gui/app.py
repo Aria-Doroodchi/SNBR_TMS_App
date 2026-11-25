@@ -1,4 +1,4 @@
-"""The dispatch window: a Worklist tab and a Settings tab.
+"""The dispatch window: a Worklist tab, a Hand-off list tab and a Settings tab.
 
 Worklist: load, tick the reports for the batch, Prepare (stamp the identity
 onto copies, packed into size-capped part folders), then record what went out
@@ -8,6 +8,11 @@ declaration, which is what the ledger records.
 
 All backend work goes through :class:`dispatch_gui.controller.DispatchController`
 on a background thread; results come back via ``after(0, ...)``.
+
+Hand-off list: the new-visit reports the lab's app exported, read from the
+lab's ``exported_by_lab.jsonl``, with what this app has marked sent. Every
+"Mark as sent" also lands in ``sent_by_sri.jsonl``, which is how the lab's app
+learns a visit is done.
 """
 
 from __future__ import annotations
@@ -39,6 +44,8 @@ _S = {
     "identified_dir": ("Identified reports folder (batches)", "dir"),
     "ledger_path": ("Ledger file (.jsonl, on the shared drive)", "savefile"),
     "size_cap_mb": ("Size cap per part folder (MB)", "int"),
+    "handoff_lab_list_dir": ("Hand-off: read the lab's list from (folder)", "dir"),
+    "handoff_sri_list_dir": ("Hand-off: write the sent list to (folder)", "dir"),
 }
 
 _STATUS_COLOR = {
@@ -137,6 +144,7 @@ class DispatchApp(ctk.CTk):
         self._tabs = ctk.CTkTabview(self, corner_radius=CORNER_RADIUS)
         self._tabs.grid(row=1, column=0, sticky="nsew", padx=PAD_X, pady=(PAD_Y, 0))
         self._build_worklist_tab(self._tabs.add("Worklist"))
+        self._build_handoff_tab(self._tabs.add("Hand-off list"))
         self._build_settings_tab(self._tabs.add("Settings"))
 
         footer = ctk.CTkFrame(self, fg_color="transparent")
@@ -270,6 +278,7 @@ class DispatchApp(ctk.CTk):
         )
         self._prepare_btn.configure(state="normal" if worklist.proposed() else "disabled")
         self._set_issues(self._controller.issues_lines())
+        self._apply_handoff()
 
     def _set_issues(self, lines: list[str]):
         self._issues.configure(state="normal")
@@ -361,6 +370,55 @@ class DispatchApp(ctk.CTk):
                 row=len(part.entries) + 1, column=0, columnspan=2,
             )
 
+    # -- hand-off list tab ----------------------------------------------------------
+
+    _HANDOFF_HEADERS = ("Visit", "Status", "Exported by the lab", "Sent", "Report in folder")
+
+    def _build_handoff_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        self._handoff_summary = ctk.CTkLabel(
+            tab, text="Nothing loaded yet.", font=FONT_SMALL, anchor="w",
+            wraplength=1050, justify="left",
+        )
+        self._handoff_summary.grid(row=0, column=0, sticky="ew", pady=(0, PAD_Y))
+        self._handoff_table = ctk.CTkScrollableFrame(tab, corner_radius=CORNER_RADIUS)
+        self._handoff_table.grid(row=1, column=0, sticky="nsew")
+        self._handoff_table.grid_columnconfigure(4, weight=1)
+
+    def _apply_handoff(self):
+        """Render the hand-off list (called on the Tk thread)."""
+        for widget in self._handoff_table.winfo_children():
+            widget.destroy()
+        self._handoff_summary.configure(text=self._controller.handoff_summary())
+        rows = self._controller.handoff_rows()
+        if not rows:
+            ctk.CTkLabel(
+                self._handoff_table, text="No new-visit reports from the lab yet.",
+                font=FONT_SMALL, text_color=DISABLED_FG, anchor="w",
+            ).grid(row=0, column=0, columnspan=5, sticky="w", padx=6, pady=6)
+            return
+        for col, text in enumerate(self._HANDOFF_HEADERS):
+            ctk.CTkLabel(self._handoff_table, text=text, font=FONT_HEADING, anchor="w").grid(
+                row=0, column=col, sticky="w", padx=6, pady=(0, 4),
+            )
+        for r, row in enumerate(rows, start=1):
+            status_color = (
+                SUCCESS_COLOR if row.sent and not row.sent.startswith("closed") else
+                (ACCENT_COLOR if row.status.startswith("waiting") else DISABLED_FG)
+            )
+            folder_text = row.file if row.in_folder else f"{row.file} - not here yet"
+            cells = (
+                (row.visit, None), (row.status, status_color), (row.exported, None),
+                (row.sent or "-", None),
+                (folder_text, None if row.in_folder else _WARN_COLOR),
+            )
+            for col, (text, color) in enumerate(cells):
+                kwargs = {"text_color": color} if color else {}
+                ctk.CTkLabel(
+                    self._handoff_table, text=text, font=FONT_SMALL, anchor="w", **kwargs,
+                ).grid(row=r, column=col, sticky="w", padx=6, pady=1)
+
     # -- settings tab ------------------------------------------------------------
 
     def _build_settings_tab(self, tab):
@@ -396,8 +454,9 @@ class DispatchApp(ctk.CTk):
         ctk.CTkLabel(
             scroll,
             text="The identified folder is refused if it sits inside a backup/sync source of the "
-                 "analysis app. The ledger holds study IDs, visit dates and file hashes only - "
-                 "never names or MRNs.",
+                 "analysis app or inside a hand-off folder shared with the lab. The ledger and the "
+                 "hand-off lists hold study IDs, visit dates and file names only - never names or "
+                 "MRNs. Leave both hand-off folders blank to work without the lab's list.",
             font=FONT_SMALL, text_color=SUBTITLE_COLOR, anchor="w", wraplength=900, justify="left",
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(PAD_Y, 4))
         row += 1
@@ -572,10 +631,17 @@ class DispatchApp(ctk.CTk):
             self._marked.add(id(entry))
         self._refresh_mark_buttons()
         self._apply_worklist(self._controller.worklist)
+        unlisted = self._controller.handoff_write_errors
         if refused:
             self._set_status(
                 f"{scope}: {recorded} recorded; {len(refused)} already marked by someone "
                 f"else - {refused[0][0]}: {refused[0][1]}", warn=True,
+            )
+        elif unlisted:
+            self._set_status(
+                f"{scope}: {recorded} report(s) recorded as sent, but the hand-off list could "
+                f"not be updated ({unlisted[-1]}). It is copied across at the next Load.",
+                warn=True,
             )
         else:
             self._set_status(f"{scope}: {recorded} report(s) recorded as sent.")

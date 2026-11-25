@@ -1,4 +1,4 @@
-"""Page 0 — Welcome screen with Quick Start and Custom Workflow options."""
+"""Page 0 — Welcome screen: Quick Start, Custom Workflow, and reports for new visits."""
 
 from __future__ import annotations
 
@@ -57,11 +57,71 @@ def graph_summary_lines(s: dict) -> list[str]:
     return lines
 
 
+def new_visit_summary_sections(s: dict) -> list[tuple[str, list[str]]]:
+    """The sections of the pop-up after "Prepare reports for new visits".
+
+    Every visit the run looked at is accounted for: exported, failed, still
+    waiting at SRI, or given no report and why -- a visit missing from the
+    reports folder must read as a rule or an error, never as an omission.
+    """
+    sections = []
+    exported = []
+    for item in s["exported"]:
+        line = f"{item['visit']} -> {item['file']} ({item['menu']}, {item['figures']} figure(s))"
+        if item.get("regenerated"):
+            line += " - rebuilt: the visit's data changed since the last export"
+        exported.append(line)
+        if item.get("fell_back"):
+            exported.append("    None of the menu's graphs had data; every available graph was used.")
+        elif item.get("missing"):
+            exported.append("    No data for: " + ", ".join(item["missing"]))
+        if s.get("pulse_variability") and item.get("pulse_overlay_missing"):
+            exported.append(
+                "    No matching Excel export, drawn from the .MEM values only: "
+                + ", ".join(item["pulse_overlay_missing"])
+            )
+    sections.append((
+        f"Exported ({len(s['exported'])})",
+        exported or ["No new patient visits to report."],
+    ))
+    if s["failed"]:
+        sections.append((
+            f"Failed ({len(s['failed'])}) - will be tried again next time",
+            [f"{f['visit']}: {f['error']}" for f in s["failed"]],
+        ))
+    if s["waiting"]:
+        sections.append((
+            f"Waiting at SRI, unchanged ({len(s['waiting'])})",
+            list(s["waiting"]),
+        ))
+    if s["newly_skipped"]:
+        sections.append((
+            "No report (patients only)",
+            [f"{visit}: {reason}" for visit, reason in s["newly_skipped"]],
+        ))
+    totals = [
+        f"Visits in the data: {s['visits_in_data']}",
+        f"Already sent, closed by SRI, or before set-up: {s['done']}",
+    ]
+    if s["still_skipped"]:
+        totals.append(f"Controls / no subject type, as before: {s['still_skipped']}")
+    if s.get("bad_lines"):
+        totals.append(f"Unreadable lines skipped in the list: {s['bad_lines']}")
+    sections.append(("Visits", totals))
+    data = f"{s['csv_file']} + new recordings" if s["csv_file"] else "full parse of the MEM folders"
+    sections.append(("Files", [
+        f"Data: {data}",
+        f"Reports folder: {s['reports_dir']}",
+        f"List: {s['list_file']}",
+    ]))
+    return sections
+
+
 class WelcomePanel(ctk.CTkFrame):
     """Welcome page — choose Quick Start (fully automatic) or Custom Workflow."""
 
     def __init__(self, parent, controller, on_done, on_custom, on_redirect,
-                 footer=None):
+                 footer=None, on_new_visit_settings=None):
         super().__init__(parent, fg_color="transparent")
         # The pinned bar at the bottom of the window; see gui.page_shell.
         self._footer = resolve_footer(self, footer)
@@ -69,6 +129,8 @@ class WelcomePanel(ctk.CTkFrame):
         self._on_done = on_done
         self._on_custom = on_custom
         self._on_redirect = on_redirect
+        # Opens Settings on the new-visit reports tab, with a message.
+        self._on_new_visit_settings = on_new_visit_settings
 
         self._status_var = ctk.StringVar()
         self._running = False
@@ -144,6 +206,34 @@ class WelcomePanel(ctk.CTkFrame):
             font=FONT_SMALL,
             text_color=SUBTITLE_COLOR,
             justify="center",
+        ).pack(pady=(0, 28))
+
+        # Reports for new visits (the hand-off to SRI)
+        self._new_visits_btn = ctk.CTkButton(
+            inner,
+            text="Prepare Reports for New Visits",
+            width=420,
+            height=BUTTON_HEIGHT + 8,
+            corner_radius=CORNER_RADIUS,
+            font=FONT_BUTTON,
+            fg_color="transparent",
+            hover_color=ACCENT_HOVER,
+            border_width=2,
+            border_color=ACCENT_COLOR,
+            text_color=ACCENT_COLOR,
+            command=self._handle_new_visits,
+        )
+        self._new_visits_btn.pack(pady=(0, 4))
+
+        ctk.CTkLabel(
+            inner,
+            text=(
+                "Export a report for every patient visit SRI has not marked\n"
+                "as sent yet. Set it up under Settings > New-visit reports."
+            ),
+            font=FONT_SMALL,
+            text_color=SUBTITLE_COLOR,
+            justify="center",
         ).pack(pady=(0, 36))
 
         # Progress bar (hidden)
@@ -205,6 +295,70 @@ class WelcomePanel(ctk.CTkFrame):
         )
 
         self.after(0, self._on_quick_start_done, summary)
+
+    # ── Reports for new visits ─────────────────────────────
+
+    def _handle_new_visits(self):
+        if self._running:
+            return
+        problems = self._controller.handoff_problems(require_setup=True)
+        if problems:
+            if self._on_new_visit_settings is not None:
+                self._on_new_visit_settings(" ".join(problems))
+            else:
+                self._on_error(" ".join(problems))
+            return
+
+        self._set_busy(True)
+        self._status_var.set("Preparing reports for new visits...")
+        self._status_label.configure(text_color=DISABLED_FG)
+        threading.Thread(target=self._new_visits_worker, daemon=True).start()
+
+    def _new_visits_worker(self):
+        try:
+            summary = self._controller.prepare_new_visit_reports(
+                status_callback=lambda msg: self.after(0, self._update_status, msg),
+            )
+        except Exception as exc:
+            self.after(0, self._on_error, f"Preparing reports failed: {type(exc).__name__}: {exc}")
+            return
+        self.after(0, self._on_new_visits_done, summary)
+
+    def _on_new_visits_done(self, summary: dict):
+        self._set_busy(False)
+        made = len(summary["exported"])
+        failed = len(summary["failed"])
+        self._status_var.set(
+            f"New-visit reports: {made} exported"
+            + (f", {failed} failed" if failed else "") + "."
+        )
+        self._status_label.configure(text_color=ERROR_COLOR if failed else SUCCESS_COLOR)
+        self._show_new_visits_popup(summary)
+
+    def _show_new_visits_popup(self, s: dict):
+        popup = ctk.CTkToplevel(self)
+        popup.title("New-Visit Reports")
+        popup.geometry("640x560")
+        popup.grab_set()
+        popup.after(100, popup.focus_force)
+        popup.grid_columnconfigure(0, weight=1)
+        popup.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(popup, text="New-Visit Reports", font=FONT_TITLE).grid(
+            row=0, column=0, padx=PAD_X, pady=(PAD_Y, 4), sticky="w",
+        )
+        scroll = ctk.CTkScrollableFrame(popup, fg_color="transparent")
+        scroll.grid(row=1, column=0, sticky="nsew", padx=PAD_X, pady=(0, PAD_Y))
+        scroll.grid_columnconfigure(0, weight=1)
+        row = 0
+        for title, lines in new_visit_summary_sections(s):
+            row = add_summary_section(scroll, row, title, lines)
+
+        ctk.CTkButton(
+            popup, text="OK", width=120, height=BUTTON_HEIGHT,
+            corner_radius=CORNER_RADIUS, font=FONT_BUTTON,
+            fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER, command=popup.destroy,
+        ).grid(row=2, column=0, pady=(0, PAD_Y))
 
     # ── UI update callbacks (main thread) ──────────────────
 
@@ -357,11 +511,13 @@ class WelcomePanel(ctk.CTkFrame):
             self._progress.start()
             self._quick_btn.configure(state="disabled")
             self._custom_btn.configure(state="disabled")
+            self._new_visits_btn.configure(state="disabled")
         else:
             self._progress.stop()
             self._progress.pack_forget()
             self._quick_btn.configure(state="normal")
             self._custom_btn.configure(state="normal")
+            self._new_visits_btn.configure(state="normal")
 
     # ── Refresh ────────────────────────────────────────────
 

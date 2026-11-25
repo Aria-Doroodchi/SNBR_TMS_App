@@ -227,6 +227,43 @@ def test_settings_tab_has_no_email_fields(app):
     assert "recipient" not in texts and "subject" not in texts
 
 
+def test_the_hand_off_tab_shows_the_labs_exports_and_what_was_sent(app, world, monkeypatch):
+    """At this point 080 was sent and re-exported (a revision), 081 and 082 sent.
+
+    Configuring the hand-off list copies the ledger's sends onto it -- per
+    visit, so the revised 080 still counts as sent for the lab -- and the tab
+    lists what the lab exported, including a visit whose PDF is not here.
+    """
+    from handoff.visit_list import SRI_LIST_NAME, LabList, VisitKey
+
+    lists = world / "handoff"
+    lists.mkdir(exist_ok=True)
+    lab = LabList(lists)
+    for number in (80, 81, 82, 83):
+        lab.record_export(
+            VisitKey.make("SNBR", number, "18/08/2026"),
+            f"report_SNBR_{number:03d}_20260818.pdf", "fp",
+        )
+    monkeypatch.setitem(app._controller.settings, ds.KEY_LAB_LIST_DIR, str(lists))
+    monkeypatch.setitem(app._controller.settings, ds.KEY_SRI_LIST_DIR, str(lists))
+
+    app._apply_worklist(app._controller.load())
+    app.update_idletasks()
+
+    sent_lines = (lists / SRI_LIST_NAME).read_text(encoding="utf-8").splitlines()
+    assert len(sent_lines) == 3
+    texts = _labels(app._handoff_table)
+    for number in (80, 81, 82, 83):
+        assert f"SNBR-{number:03d} 18/08/2026" in texts
+    assert texts.count("sent") == 3 and texts.count("waiting at SRI") == 1
+    assert "report_SNBR_083_20260818.pdf - not here yet" in texts
+    summary = app._handoff_summary.cget("text")
+    assert "1 waiting to be sent, 3 sent" in summary
+    issues = app._issues.get("1.0", "end")
+    assert "The lab exported SNBR-083 18/08/2026" in issues
+    assert "3 send(s) from the ledger were copied" in issues
+
+
 def test_a_failed_read_on_the_worker_thread_gives_the_window_back(app, world, monkeypatch, tmp_path):
     """The genuine thread, not a stand-in: the error must reach the status line.
 

@@ -1,4 +1,4 @@
-"""Settings page — read-only display of Quick Start defaults."""
+"""Settings page — the Quick Start defaults (read-only) and the new-visit reports tab."""
 
 from __future__ import annotations
 
@@ -16,12 +16,16 @@ from gui.theme import (
     SUBTITLE_COLOR,
     PAD_X, PAD_Y, SECTION_PAD_Y, BUTTON_HEIGHT, CORNER_RADIUS,
 )
+from gui.new_visit_settings import NewVisitSettingsTab
 from gui.page_shell import resolve_footer
 from gui.widgets import add_summary_section
 
 
 class SettingsPanel(ctk.CTkFrame):
-    """Read-only settings page showing Quick Start defaults."""
+    """Settings: a read-only Quick Start tab and the editable new-visit reports tab."""
+
+    TAB_QUICK_START = "Quick Start defaults"
+    TAB_NEW_VISITS = "New-visit reports"
 
     def __init__(self, parent, controller, on_back, footer=None):
         super().__init__(parent, fg_color="transparent")
@@ -36,15 +40,22 @@ class SettingsPanel(ctk.CTkFrame):
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)  # scrollable area expands
+        self.grid_rowconfigure(1, weight=1)  # the tabs expand
 
         # Title
         ctk.CTkLabel(
             self, text="Settings", font=FONT_TITLE, anchor="w",
         ).grid(row=0, column=0, sticky="w", padx=PAD_X, pady=(SECTION_PAD_Y, 4))
 
+        self._tabs = ctk.CTkTabview(self, corner_radius=CORNER_RADIUS)
+        self._tabs.grid(row=1, column=0, sticky="nsew", padx=PAD_X, pady=(0, PAD_Y))
+        quick = self._tabs.add(self.TAB_QUICK_START)
+        new_visits = self._tabs.add(self.TAB_NEW_VISITS)
+
+        quick.grid_columnconfigure(0, weight=1)
+        quick.grid_rowconfigure(1, weight=1)  # scrollable area expands
         ctk.CTkLabel(
-            self,
+            quick,
             text=(
                 "These are the current default settings for Quick Start.\n"
                 "To change them, run a Custom Workflow and save new defaults."
@@ -53,12 +64,17 @@ class SettingsPanel(ctk.CTkFrame):
             text_color=SUBTITLE_COLOR,
             anchor="w",
             justify="left",
-        ).grid(row=1, column=0, sticky="w", padx=PAD_X, pady=(0, SECTION_PAD_Y))
+        ).grid(row=0, column=0, sticky="w", pady=(0, PAD_Y))
 
         # Scrollable content area
-        self._scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self._scroll.grid(row=2, column=0, sticky="nsew", padx=PAD_X, pady=(0, PAD_Y))
+        self._scroll = ctk.CTkScrollableFrame(quick, fg_color="transparent")
+        self._scroll.grid(row=1, column=0, sticky="nsew")
         self._scroll.grid_columnconfigure(0, weight=1)
+
+        new_visits.grid_columnconfigure(0, weight=1)
+        new_visits.grid_rowconfigure(0, weight=1)
+        self._new_visits = NewVisitSettingsTab(new_visits, self._controller)
+        self._new_visits.grid(row=0, column=0, sticky="nsew")
 
         # Navigation (pinned; see gui.page_shell)
         nav = ctk.CTkFrame(self._footer, fg_color="transparent")
@@ -81,8 +97,15 @@ class SettingsPanel(ctk.CTkFrame):
 
     # ── Refresh ────────────────────────────────────────────
 
+    def select_tab(self, name: str, message: str = "") -> None:
+        """Bring *name* to the front, optionally with a message on the new-visit tab."""
+        self._tabs.set(name)
+        if message and name == self.TAB_NEW_VISITS:
+            self._new_visits.show_message(message, warn=True)
+
     def refresh(self):
-        """Rebuild the scrollable content with current saved defaults."""
+        """Rebuild both tabs from the current saved defaults."""
+        self._new_visits.refresh()
         # Clear existing content
         for widget in self._scroll.winfo_children():
             widget.destroy()

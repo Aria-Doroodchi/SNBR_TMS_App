@@ -122,6 +122,19 @@ QUICK_START_STEPS = (
 # Unset means "every graph the participant has data for", the original rule.
 KEY_SELECTED_GRAPHS = "selected_graphs"
 
+# "Prepare reports for new visits" -- the hand-off to SRI (see handoff/).
+# Folders, not files: the two list files have fixed names. This app writes
+# exported_by_lab.jsonl into the export folder and reads SRI's
+# sent_by_sri.jsonl from the import folder; the reports go to their own folder.
+KEY_HANDOFF_LIST_EXPORT_DIR = "handoff_list_export_dir"
+KEY_HANDOFF_LIST_IMPORT_DIR = "handoff_list_import_dir"
+KEY_HANDOFF_REPORTS_DIR = "handoff_reports_dir"
+# The graphs a new-visit report carries, as GRAPH_REGISTRY keys, chosen apart
+# for a participant's first visit and for a follow-up. Unset means the
+# defaults in AppController.default_handoff_graphs.
+KEY_HANDOFF_GRAPHS_ONE_VISIT = "handoff_graphs_one_visit"
+KEY_HANDOFF_GRAPHS_MULTI_VISIT = "handoff_graphs_multi_visit"
+
 KEY_REDCAP_DATA_DIR = "redcap_data_dir"
 KEY_REDCAP_DICT_DIR = "redcap_dict_dir"
 KEY_REDCAP_TEMPLATE_DIR = "redcap_template_dir"
@@ -189,6 +202,11 @@ def load_defaults() -> dict[str, str]:
         KEY_DATA_MODE: raw.get(KEY_DATA_MODE, ""),
         KEY_SELECTED_GRAPHS: raw.get(KEY_SELECTED_GRAPHS, []),
         KEY_SKIPPED_STEPS: raw.get(KEY_SKIPPED_STEPS, []),
+        KEY_HANDOFF_LIST_EXPORT_DIR: raw.get(KEY_HANDOFF_LIST_EXPORT_DIR, ""),
+        KEY_HANDOFF_LIST_IMPORT_DIR: raw.get(KEY_HANDOFF_LIST_IMPORT_DIR, ""),
+        KEY_HANDOFF_REPORTS_DIR: raw.get(KEY_HANDOFF_REPORTS_DIR, ""),
+        KEY_HANDOFF_GRAPHS_ONE_VISIT: raw.get(KEY_HANDOFF_GRAPHS_ONE_VISIT, []),
+        KEY_HANDOFF_GRAPHS_MULTI_VISIT: raw.get(KEY_HANDOFF_GRAPHS_MULTI_VISIT, []),
         KEY_REDCAP_DATA_DIR: raw.get(KEY_REDCAP_DATA_DIR, ""),
         KEY_REDCAP_DICT_DIR: raw.get(KEY_REDCAP_DICT_DIR, ""),
         KEY_REDCAP_TEMPLATE_DIR: raw.get(KEY_REDCAP_TEMPLATE_DIR, ""),

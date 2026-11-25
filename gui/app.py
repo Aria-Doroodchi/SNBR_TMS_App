@@ -222,6 +222,7 @@ class TMSApp(ctk.CTk):
                 on_done=lambda: self._show_page("finish"),
                 on_custom=lambda: self._show_page("file_panel"),
                 on_redirect=lambda name: self._show_page(name),
+                on_new_visit_settings=self._show_new_visit_settings,
             ),
         )
 
@@ -350,7 +351,9 @@ class TMSApp(ctk.CTk):
             ),
         )
 
-        # Settings (not in page order — accessed via toolbar)
+        # Settings (not in page order — accessed via toolbar). Not a scrolling
+        # page: each of its tabs scrolls its own content, and the new-visit tab
+        # keeps its Save / Set up bar in view beneath it.
         self._add_page(
             "settings",
             lambda parent, footer: SettingsPanel(
@@ -359,6 +362,7 @@ class TMSApp(ctk.CTk):
                 controller=self._controller,
                 on_back=self._return_from_settings,
             ),
+            scrolling=False,
         )
 
     def _show_page(self, name: str):
@@ -376,6 +380,11 @@ class TMSApp(ctk.CTk):
         label = _NAME_TO_LABEL.get(name)
         if label and hasattr(self, "_jump_var"):
             self._jump_var.set(label)
+
+    def _show_new_visit_settings(self, message: str = ""):
+        """Open Settings on the new-visit reports tab (from the Welcome page)."""
+        self._show_page("settings")
+        self._pages["settings"].select_tab(SettingsPanel.TAB_NEW_VISITS, message)
 
     def _return_from_settings(self):
         """Navigate back to whichever page the user was on before Settings."""

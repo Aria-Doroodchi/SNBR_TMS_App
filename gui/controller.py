@@ -6,6 +6,7 @@ import matplotlib
 matplotlib.use("Agg")  # noqa: E402 — must precede any pyplot import
 
 import json
+import os
 from datetime import date, datetime
 from pathlib import Path
 
@@ -35,6 +36,22 @@ from core.user_settings import (
     KEY_EMAIL_USERNAME, KEY_EMAIL_FROM,
     KEY_EMAIL_DEFAULT_TO, KEY_EMAIL_DEFAULT_CC, KEY_EMAIL_DEFAULT_BCC,
     KEY_EMAIL_SUBJECT, KEY_EMAIL_BODY, KEY_EMAIL_REMEMBER_PASSWORD,
+    KEY_HANDOFF_LIST_EXPORT_DIR, KEY_HANDOFF_LIST_IMPORT_DIR, KEY_HANDOFF_REPORTS_DIR,
+    KEY_HANDOFF_GRAPHS_ONE_VISIT, KEY_HANDOFF_GRAPHS_MULTI_VISIT,
+)
+from handoff.visit_list import (
+    STATUS_LABELS as HANDOFF_STATUS_LABELS,
+    LabList,
+    ListAlreadySetUp,
+    read_state as read_handoff_state,
+)
+from handoff.visits import (
+    MENU_LABELS,
+    MENU_MULTI_VISIT,
+    MENU_ONE_VISIT,
+    choose_graphs,
+    data_visits,
+    plan_run,
 )
 from parser.recording_target import MUSCLE_COLUMN, SIDE_COLUMN, target_key, target_label
 from parser.xlsx_parser import (
@@ -2988,6 +3005,357 @@ class AppController:
         outcome["warnings"] = [w for r in usable.values() for w in r.get("warnings", [])]
         return usable
 
+    # ── New-visit reports (the hand-off to SRI) ────────────
+    #
+    # "Prepare reports for new visits" on the Welcome page. The data comes
+    # from the saved archive CSV plus any newer recordings (a full parse when
+    # no archive is found); the patient visits nobody has reported yet get
+    # one PDF each in the hand-off reports folder, and the lab's list records
+    # them. SRI's list says what was sent. See handoff/ for the files.
+
+    # Graph types that only say something across two or more visits. The
+    # one-visit menu starts without them.
+    _LONGITUDINAL_GRAPH_TYPES = frozenset({
+        "over_time", "trajectory", "visit_profiles", "rmt_over_time",
+    })
+
+    def default_handoff_graphs(self, menu: str) -> list[str]:
+        """The graphs a menu holds before the user saves one, in registry order.
+
+        Quick Start's saved selection when there is one, else every graph.
+        The one-visit menu then leaves out the longitudinal graphs, which
+        have no second visit to draw.
+        """
+        from gui.visualization_panel import GRAPH_REGISTRY
+
+        base = set(self.get_selected_graphs_default()) or {e.key for e in GRAPH_REGISTRY}
+        keys = [e.key for e in GRAPH_REGISTRY if e.key in base]
+        if menu == MENU_ONE_VISIT:
+            single = [
+                e.key for e in GRAPH_REGISTRY
+                if e.graph_type not in self._LONGITUDINAL_GRAPH_TYPES
+            ]
+            keys = [k for k in keys if k in single] or single
+        return keys
+
+    def get_handoff_settings(self) -> dict:
+        """The saved hand-off folders and the two graph menus.
+
+        ``graphs_saved`` says, per menu, whether the keys are the user's own
+        choice or the defaults above.
+        """
+        from gui.visualization_panel import GRAPH_REGISTRY
+
+        saved = load_defaults()
+        settings = {
+            "list_export_dir": str(saved.get(KEY_HANDOFF_LIST_EXPORT_DIR, "") or ""),
+            "list_import_dir": str(saved.get(KEY_HANDOFF_LIST_IMPORT_DIR, "") or ""),
+            "reports_dir": str(saved.get(KEY_HANDOFF_REPORTS_DIR, "") or ""),
+            "graphs_saved": {},
+        }
+        for menu, key in (
+            (MENU_ONE_VISIT, KEY_HANDOFF_GRAPHS_ONE_VISIT),
+            (MENU_MULTI_VISIT, KEY_HANDOFF_GRAPHS_MULTI_VISIT),
+        ):
+            stored = saved.get(key, [])
+            wanted = {str(k) for k in stored} if isinstance(stored, list) else set()
+            keys = [e.key for e in GRAPH_REGISTRY if e.key in wanted]
+            settings[menu] = keys or self.default_handoff_graphs(menu)
+            settings["graphs_saved"][menu] = bool(keys)
+        return settings
+
+    def save_handoff_settings(
+        self,
+        list_export_dir: str,
+        list_import_dir: str,
+        reports_dir: str,
+        graphs_one_visit: list[str],
+        graphs_multi_visit: list[str],
+    ) -> list[str]:
+        """Validate then persist; returns the problems (nothing saved if any).
+
+        An empty graph menu is refused rather than saved: ``save_defaults``
+        drops an empty list, which would quietly bring the defaults back.
+        """
+        folders = {
+            "Folder this app writes its list to": list_export_dir.strip(),
+            "Folder this app reads SRI's list from": list_import_dir.strip(),
+            "Folder new-visit reports are exported to": reports_dir.strip(),
+        }
+        problems = [
+            f"{label} does not exist: {path}"
+            for label, path in folders.items() if path and not Path(path).is_dir()
+        ]
+        if not graphs_one_visit:
+            problems.append("Tick at least one graph for patients with one visit.")
+        if not graphs_multi_visit:
+            problems.append("Tick at least one graph for patients with two or more visits.")
+        if problems:
+            return problems
+        save_defaults(**{
+            KEY_HANDOFF_LIST_EXPORT_DIR: list_export_dir.strip(),
+            KEY_HANDOFF_LIST_IMPORT_DIR: list_import_dir.strip(),
+            KEY_HANDOFF_REPORTS_DIR: reports_dir.strip(),
+            KEY_HANDOFF_GRAPHS_ONE_VISIT: [str(k) for k in graphs_one_visit],
+            KEY_HANDOFF_GRAPHS_MULTI_VISIT: [str(k) for k in graphs_multi_visit],
+        })
+        return []
+
+    def handoff_problems(self, require_setup: bool = True) -> list[str]:
+        """What stops a hand-off run (or, without *require_setup*, the set-up)."""
+        settings = self.get_handoff_settings()
+        problems = []
+        for key, label in (
+            ("list_export_dir", "the folder this app writes its list to"),
+            ("list_import_dir", "the folder this app reads SRI's list from"),
+            ("reports_dir", "the folder new-visit reports are exported to"),
+        ):
+            path = settings[key]
+            if not path:
+                problems.append(f"Choose {label}.")
+            elif not Path(path).is_dir():
+                problems.append(f"Not found - {label}: {path}")
+        if not (load_defaults().get(KEY_MEM_DIR) or self._mem_paths):
+            problems.append(
+                "Save the MEM folder on the Import Settings page (Custom Workflow) first."
+            )
+        if require_setup and not problems and not LabList(settings["list_export_dir"]).is_set_up():
+            problems.append(
+                "The hand-off list is not set up yet. Set it up once in Settings > "
+                "New-visit reports; every visit already in the data then counts as sent."
+            )
+        return problems
+
+    def handoff_overview(self) -> dict:
+        """The list as both sides wrote it, for the Settings tab.
+
+        Never raises: a folder that is not set or not found is reported in
+        ``error`` instead, since the tab must open either way.
+        """
+        settings = self.get_handoff_settings()
+        overview = {"error": "", "set_up": False, "setup": None, "counts": {}, "rows": [],
+                    "lab_files": [], "sri_files": [], "bad_lines": 0}
+        if not settings["list_export_dir"]:
+            overview["error"] = "Choose the folders below, then save."
+            return overview
+        try:
+            state = read_handoff_state(settings["list_export_dir"], settings["list_import_dir"])
+        except Exception as exc:
+            overview["error"] = str(exc)
+            return overview
+        overview.update(
+            set_up=state.is_set_up, setup=state.setup, counts=state.counts(),
+            lab_files=[str(p) for p in state.lab_files],
+            sri_files=[str(p) for p in state.sri_files], bad_lines=state.bad_lines,
+        )
+        for entry in state.tracked():
+            sent = entry.sent
+            overview["rows"].append({
+                "visit": entry.key.label(),
+                "status": HANDOFF_STATUS_LABELS[entry.status],
+                "file": entry.exported.file,
+                "exported": entry.exported.at[:16].replace("T", " "),
+                "sent": f"{sent.at[:10]} by {sent.user}" if sent is not None else "",
+            })
+        return overview
+
+    def _load_handoff_dataframe(self, status) -> tuple[pd.DataFrame, str]:
+        """The saved archive CSV plus newer recordings, or a full parse.
+
+        The archive is the saved one when it exists, else the newest in the
+        default archive folder; with neither, every MEM file is parsed. The
+        import folders are the saved Quick Start ones. Returns the frame and
+        the archive used (``""`` for a full parse).
+        """
+        saved = load_defaults()
+        csv_path = str(saved.get(KEY_CSV_FILE, "") or "")
+        if not (csv_path and Path(csv_path).is_file()):
+            latest = find_latest_csv(self._CSV_ARCHIVE_DIR)
+            csv_path = str(latest) if latest is not None else ""
+        self.set_paths(
+            mem_path=saved.get(KEY_MEM_DIR, "") or list(self._mem_paths),
+            csp_path=saved.get(KEY_CSP_DIR, ""),
+            cmap_path=saved.get(KEY_CMAP_DIR, ""),
+            xlsx_path=saved.get(KEY_XLSX_DIR, ""),
+            csv_path=csv_path,
+            mem_recursive=bool(saved.get(KEY_MEM_RECURSIVE, False)),
+            csp_recursive=bool(saved.get(KEY_CSP_RECURSIVE, False)),
+            cmap_recursive=bool(saved.get(KEY_CMAP_RECURSIVE, False)),
+            xlsx_recursive=bool(saved.get(KEY_XLSX_RECURSIVE, False)),
+        )
+        if not self._mem_paths:
+            raise ValueError("No MEM folder is saved; set it on the Import Settings page.")
+        errors = self.validate_paths()
+        if errors:
+            raise ValueError("Import Settings: " + "; ".join(errors))
+        status(
+            "Loading the archive and parsing new recordings..." if csv_path
+            else "No archive CSV found - parsing every MEM file..."
+        )
+        df = self.parse_and_build()
+        if df is None or df.empty:
+            raise ValueError("The data frame is empty.")
+        return df, csv_path
+
+    def setup_handoff_list(self, status_callback=None) -> dict:
+        """Record every visit now in the data as already reported. Once only.
+
+        Every visit, not only the patients': a control re-typed later must not
+        surface as a visit nobody reported. Raises ``ListAlreadySetUp`` if the
+        list in the export folder was set up before.
+        """
+        def _status(msg: str):
+            if status_callback:
+                status_callback(msg)
+
+        problems = self.handoff_problems(require_setup=False)
+        if problems:
+            raise ValueError(" ".join(problems))
+        lab = LabList(self.get_handoff_settings()["list_export_dir"])
+        if lab.is_set_up():
+            raise ListAlreadySetUp(f"The list in {lab.folder} is already set up.")
+        df, csv_path = self._load_handoff_dataframe(_status)
+        _status("Recording every visit as already reported...")
+        visits = data_visits(df)
+        count = lab.set_up([v.key for v in visits])
+        latest = max(visits, key=lambda v: v.visit_date) if visits else None
+        return {
+            "visits": count,
+            "patients": sum(1 for v in visits if v.is_patient),
+            "latest": latest.visit_date.strftime(self._DATE_FMT) if latest else "",
+            "csv_file": csv_path,
+            "list_file": str(lab.path),
+        }
+
+    def _seed_visit_selection(self, pid: int, visit_date: datetime) -> None:
+        """Select every recording target of the visit, as the Participant page does.
+
+        An archive that predates recording targets falls back to the cortex
+        options instead.
+        """
+        targets = self.get_target_options(pid, visit_date)
+        if targets:
+            self.set_selected_targets(targets)
+            self.set_selected_cortex(None)
+            return
+        self.set_selected_targets([])
+        cortices = self.get_cortex_options(pid, visit_date)
+        if len(cortices) > 1:
+            self.set_selected_cortex(cortices)
+        else:
+            self.set_selected_cortex(cortices[0] if cortices else None)
+
+    def _export_handoff_report(self, visit, menu_keys: list[str], reports_dir: str,
+                               status, prefix: str) -> dict:
+        """Draw *visit*'s report and write it over ``<reports_dir>/<report name>``.
+
+        Written to a hidden ``.partial`` file first and then moved into place,
+        so the synced folder never shows SRI half a PDF. The name is the
+        visit's own, never uniquified: the dispatch app keys on it.
+        """
+        import matplotlib.pyplot as plt
+        from gui.visualization_panel import GRAPH_REGISTRY
+        from reports.pdf_renderer import render_figures_to_pdf
+
+        self.set_selected_participant(visit.participant_id, visit.visit_date)
+        self.set_report_figures([])
+        self._seed_visit_selection(visit.participant_id, visit.visit_date)
+        available = [
+            e.key for e in GRAPH_REGISTRY if self.has_data_for_graph(e.graph_type, e.measure)
+        ]
+        keys, missing, fell_back = choose_graphs(menu_keys, available)
+        items, drawn, no_pulses = self._build_report_items(keys, status, prefix)
+        final = Path(reports_dir) / visit.report_name
+        partial = final.with_name(f".{final.name}.partial")
+        try:
+            if not items:
+                raise ValueError("Could not generate any figures.")
+            status(f"{prefix}Writing the PDF...")
+            render_figures_to_pdf(items, partial)
+            os.replace(partial, final)
+        finally:
+            if partial.exists():
+                partial.unlink()
+            for item in items:
+                plt.close(item.figure)
+        labels = {e.key: e.label for e in GRAPH_REGISTRY}
+        return {
+            "path": str(final),
+            "graphs": [labels[k] for k in keys],
+            "missing": [labels[k] for k in missing],
+            "fell_back": fell_back,
+            "figures": sum(1 for item in items if item.section_key != "summary"),
+            "pulse_overlay_missing": no_pulses,
+        }
+
+    def prepare_new_visit_reports(self, status_callback=None) -> dict:
+        """Export a report for every patient visit not yet sent. The Welcome button.
+
+        Visits SRI marked sent or closed, and those in the data at set-up, are
+        done. A report exported earlier and still waiting is left alone unless
+        the visit's data changed, in which case it is rebuilt over the same
+        file. A visit that fails is named and stays new for the next run.
+        """
+        def _status(msg: str):
+            if status_callback:
+                status_callback(msg)
+
+        problems = self.handoff_problems(require_setup=True)
+        if problems:
+            raise ValueError(" ".join(problems))
+        settings = self.get_handoff_settings()
+        lab = LabList(settings["list_export_dir"])
+        df, csv_path = self._load_handoff_dataframe(_status)
+        _status("Reading the hand-off list...")
+        state = read_handoff_state(settings["list_export_dir"], settings["list_import_dir"])
+        visits = data_visits(df)
+        plan = plan_run(visits, state)
+
+        regenerated = {v.key for v in plan.regenerate}
+        summary: dict = {
+            "csv_file": csv_path,
+            "reports_dir": settings["reports_dir"],
+            "list_file": str(lab.path),
+            "visits_in_data": len(visits),
+            "to_export": len(plan.export),
+            "exported": [],
+            "failed": [],
+            "waiting": [v.key.label() for v in plan.waiting],
+            "done": len(plan.done),
+            "newly_skipped": [(v.key.label(), reason) for v, reason in plan.newly_skipped],
+            "still_skipped": len(plan.still_skipped),
+            "bad_lines": state.bad_lines,
+        }
+        if plan.newly_skipped:
+            lab.record_skipped([(v.key, reason) for v, reason in plan.newly_skipped])
+
+        self.set_pulse_variability(self.get_pulse_variability_default())
+        summary["pulse_variability"] = self.get_pulse_variability()
+        total = len(plan.export)
+        for index, visit in enumerate(plan.export, 1):
+            prefix = f"Report {index}/{total} - {visit.key.label()}: "
+            try:
+                result = self._export_handoff_report(
+                    visit, settings[visit.menu], settings["reports_dir"], _status, prefix,
+                )
+                lab.record_export(
+                    visit.key, visit.report_name, visit.fingerprint,
+                    menu=visit.menu, graphs=result["figures"],
+                )
+            except Exception as exc:
+                summary["failed"].append({
+                    "visit": visit.key.label(), "error": f"{type(exc).__name__}: {exc}",
+                })
+                continue
+            summary["exported"].append({
+                "visit": visit.key.label(),
+                "file": visit.report_name,
+                "menu": MENU_LABELS[visit.menu],
+                "regenerated": visit.key in regenerated,
+                **result,
+            })
+        return summary
+
     # ── Quick Start ─────────────────────────────────────────
 
     def set_quick_start_message(self, msg: str) -> None:
@@ -3368,6 +3736,83 @@ class AppController:
 
         return missing
 
+    def _build_report_items(self, report_keys: list[str], status=None,
+                            prefix: str = "") -> tuple[list, list[str], list[str]]:
+        """The header page plus every figure of *report_keys*, as ReportItems.
+
+        For the selected participant and visit. A graph that fails is left
+        out rather than stopping the report -- the best-effort rule Quick
+        Start has always applied. Returns ``(items, pulses drawn, pulses
+        missing)``, the last two naming the profile graphs that did or did not
+        get their individual pulses.
+        """
+        from gui.visualization_panel import GRAPH_REGISTRY
+        from matplotlib.figure import Figure
+        from reports.captions import caption_for
+        from reports.pdf_layout import ReportItem
+
+        def _status(msg: str):
+            if status:
+                status(f"{prefix}{msg}")
+
+        items: list = []
+        drawn: list[str] = []
+        missing: list[str] = []
+        _status("Generating header figure...")
+        try:
+            header_fig = self.build_header_figure()
+            items.append(ReportItem(
+                figure=header_fig, caption=None, section_key="summary",
+            ))
+        except Exception:
+            pass
+
+        total = len(report_keys)
+        for idx, key in enumerate(report_keys, 1):
+            _status(f"Generating figures {idx}/{total}...")
+            entry = next(e for e in GRAPH_REGISTRY if e.key == key)
+            try:
+                result = self.generate_figure(
+                    entry.graph_type, entry.measure,
+                    match_by=entry.match_by,
+                )
+                overlay = self.get_last_pulse_overlay()
+                if overlay is not None:
+                    (drawn if overlay["drawn"] else missing).append(entry.label)
+                figs, _axes, plot_data = result[0], result[1], result[2]
+                figure_keys = (
+                    plot_data.get("figure_keys")
+                    if isinstance(plot_data, dict) else None
+                )
+                if isinstance(figs, list):
+                    for i, f in enumerate(figs):
+                        if f is None:
+                            continue
+                        sub_key = (
+                            figure_keys[i]
+                            if figure_keys and i < len(figure_keys) else None
+                        )
+                        items.append(ReportItem(
+                            figure=f,
+                            caption=caption_for(
+                                entry.graph_type, entry.measure,
+                                plot_data, sub_key,
+                            ),
+                            section_key=entry.key,
+                        ))
+                elif isinstance(figs, Figure):
+                    items.append(ReportItem(
+                        figure=figs,
+                        caption=caption_for(
+                            entry.graph_type, entry.measure,
+                            plot_data, None,
+                        ),
+                        section_key=entry.key,
+                    ))
+            except Exception:
+                pass
+        return items, drawn, missing
+
     def run_default_phases(
         self,
         from_index: int,
@@ -3536,9 +3981,6 @@ class AppController:
         # Phase 5 — visualization: generate all figures
         if from_index <= 5 < to_index:
             from gui.visualization_panel import GRAPH_REGISTRY
-            from matplotlib.figure import Figure
-            from reports.captions import caption_for
-            from reports.pdf_layout import ReportItem
 
             available_keys: list[str] = []
             for entry in GRAPH_REGISTRY:
@@ -3567,63 +4009,9 @@ class AppController:
             self.set_pulse_variability(self.get_pulse_variability_default())
             summary["pulse_variability"] = self.get_pulse_variability()
 
-            all_items: list = []
-            _status("Generating header figure...")
-            try:
-                header_fig = self.build_header_figure()
-                all_items.append(ReportItem(
-                    figure=header_fig, caption=None, section_key="summary",
-                ))
-            except Exception:
-                pass
-
-            total = len(report_keys)
-            for idx, key in enumerate(report_keys, 1):
-                _status(f"Generating figures {idx}/{total}...")
-                entry = next(e for e in GRAPH_REGISTRY if e.key == key)
-                try:
-                    result = self.generate_figure(
-                        entry.graph_type, entry.measure,
-                        match_by=entry.match_by,
-                    )
-                    overlay = self.get_last_pulse_overlay()
-                    if overlay is not None:
-                        summary[
-                            "pulse_overlay_drawn" if overlay["drawn"]
-                            else "pulse_overlay_missing"
-                        ].append(entry.label)
-                    figs, _axes, plot_data = result[0], result[1], result[2]
-                    figure_keys = (
-                        plot_data.get("figure_keys")
-                        if isinstance(plot_data, dict) else None
-                    )
-                    if isinstance(figs, list):
-                        for i, f in enumerate(figs):
-                            if f is None:
-                                continue
-                            sub_key = (
-                                figure_keys[i]
-                                if figure_keys and i < len(figure_keys) else None
-                            )
-                            all_items.append(ReportItem(
-                                figure=f,
-                                caption=caption_for(
-                                    entry.graph_type, entry.measure,
-                                    plot_data, sub_key,
-                                ),
-                                section_key=entry.key,
-                            ))
-                    elif isinstance(figs, Figure):
-                        all_items.append(ReportItem(
-                            figure=figs,
-                            caption=caption_for(
-                                entry.graph_type, entry.measure,
-                                plot_data, None,
-                            ),
-                            section_key=entry.key,
-                        ))
-                except Exception:
-                    pass
+            all_items, drawn, missing = self._build_report_items(report_keys, _status)
+            summary["pulse_overlay_drawn"].extend(drawn)
+            summary["pulse_overlay_missing"].extend(missing)
 
             if not all_items:
                 raise ValueError("Could not generate any figures.")

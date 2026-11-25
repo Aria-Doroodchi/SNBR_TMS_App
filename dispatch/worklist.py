@@ -94,15 +94,22 @@ def week_start_of(today: date | None = None) -> date:
     return today - timedelta(days=today.weekday())
 
 
-def ensure_initialised(ledger: Ledger, reports: list[ReportFile], today: date | None = None) -> int:
+def ensure_initialised(
+    ledger: Ledger, reports: list[ReportFile], today: date | None = None, keep=(),
+) -> int:
     """First run: seed the back-catalogue as closed. Returns how many were seeded.
 
     Idempotent -- a ledger that already carries an ``initialised`` event is
     left alone, so a second machine opening the same ledger does not re-seed.
+    *keep* holds ``(participant key, visit token)`` pairs never to seed: the
+    visits the lab's hand-off list says are waiting to be sent, which would
+    otherwise be closed unsent just for having been exported last week.
     """
     if ledger.state().initialised:
         return 0
     week_start = week_start_of(today)
+    keep = set(keep)
+    reports = [r for r in reports if (r.key, r.visit_token) not in keep]
     seeded = ledger.seed(reports, week_start)
     ledger.initialise(week_start)
     return seeded
