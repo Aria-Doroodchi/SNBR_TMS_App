@@ -141,6 +141,29 @@ def _noop(*_args, **_kwargs):
     return None
 
 
+# A ttk theme that draws the background colours its styles set.
+COLOUR_THEME = "clam"
+
+
+def use_colour_ttk_theme(widget, platform: str = sys.platform) -> str:
+    """On macOS, switch ttk off the native ``aqua`` theme. Returns the theme in use.
+
+    The participant page's calendar (tkcalendar) is made of ttk labels and
+    colours its days through ttk styles: green for days with a visit, blue for
+    the header and the selected day. ``aqua`` ignores label backgrounds, so on
+    a Mac none of those colours showed. ``clam`` draws them. The theme is
+    global to the Tk interpreter, but the calendar is the only ttk widget in
+    these apps (CustomTkinter only reads a ttk colour), so nothing else
+    changes. Windows and Linux keep their theme.
+    """
+    from tkinter import ttk
+
+    style = ttk.Style(widget)
+    if platform == "darwin" and style.theme_use() == "aqua":
+        style.theme_use(COLOUR_THEME)
+    return style.theme_use()
+
+
 def persistent_mpl_config_dir(
     app_name: str,
     frozen: bool | None = None,

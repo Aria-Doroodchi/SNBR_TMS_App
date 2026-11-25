@@ -156,3 +156,16 @@ def test_every_app_applies_the_fixes_before_it_builds(entry, app_module):
     assert main_src.index("use_persistent_mpl_cache(") < main_src.index(".app import")
     app_src = (APP_ROOT / app_module).read_text()
     assert "macos_tk.apply()" in app_src
+
+
+# --------------------------------------------------------------------------
+# ttk theme for the calendar
+# --------------------------------------------------------------------------
+
+def test_only_macos_leaves_the_aqua_theme(tk_root):
+    from tkinter import ttk
+
+    style = ttk.Style(tk_root)
+    before = style.theme_use()
+    assert macos_tk.use_colour_ttk_theme(tk_root, platform="win32") == before
+    assert macos_tk.use_colour_ttk_theme(tk_root, platform="darwin") != "aqua"

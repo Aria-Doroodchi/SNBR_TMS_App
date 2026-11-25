@@ -133,8 +133,8 @@ app = BUNDLE(
     info_plist={
         'CFBundleName': 'SNBR TMS App',
         'CFBundleDisplayName': 'SNBR TMS App',
-        'CFBundleShortVersionString': '1.1.1',
-        'CFBundleVersion': '1.1.1',
+        'CFBundleShortVersionString': '1.1.2',
+        'CFBundleVersion': '1.1.2',
         'NSHighResolutionCapable': True,  # crisp matplotlib on Retina displays
         'LSMinimumSystemVersion': '11.0',
         'NSAppleEventsUsageDescription':

@@ -80,3 +80,35 @@ def test_label_under_the_calendar_tracks_the_selection(tk_root, controller):
         assert panel._subject_type_var.get() == "Participant type: Control"
     finally:
         panel.destroy()
+
+
+def test_visit_days_are_marked_in_a_theme_that_draws_them(tk_root, controller):
+    """Green visit days are ttk style backgrounds. macOS's native 'aqua' ttk
+    theme ignores label backgrounds, so on a Mac the calendar showed no green
+    (nor its blue header or selection) until the panel moved ttk to 'clam'."""
+    from tkinter import ttk
+
+    from gui.participant_panel import ParticipantPanel, _VISIT_TAG
+
+    panel = ParticipantPanel(tk_root, controller, on_next=lambda: None, on_back=lambda: None)
+    try:
+        panel.refresh()
+        panel._study_var.set("SNBR")
+        panel._on_study_changed("SNBR")
+        cal = panel._calendar
+        # Select another day of that month: a selected day shows the selection
+        # colour instead, as it should.
+        cal.selection_set(datetime(2026, 8, 10))
+        cal.see(datetime(2026, 8, 10))
+        tk_root.update_idletasks()
+
+        visit_style = f"tag_{_VISIT_TAG}.{cal._style_prefixe}.TLabel"
+        styles = {lbl.cget("text"): str(lbl.cget("style"))
+                  for row in cal._calendar for lbl in row}
+        assert styles["18"] == visit_style          # the visit day is tagged
+        assert styles["17"] != visit_style          # its neighbour is not
+        assert ttk.Style().lookup(visit_style, "background") == "#2ECC71"
+        if sys.platform == "darwin":
+            assert ttk.Style().theme_use() != "aqua"
+    finally:
+        panel.destroy()

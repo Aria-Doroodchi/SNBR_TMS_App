@@ -12,6 +12,7 @@ from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, SUBTITLE_COLOR,
     PAD_X, PAD_Y, SECTION_PAD_Y, BUTTON_HEIGHT, CORNER_RADIUS,
 )
+from gui import macos_tk
 from gui.page_shell import resolve_footer
 
 # Tag used on the tkcalendar widget to mark visit dates.
@@ -136,6 +137,9 @@ class ParticipantPanel(ctk.CTkFrame):
             row=0, column=0, sticky="w", pady=(0, 4),
         )
 
+        # macOS's native ttk theme ignores the calendar's colours (green visit
+        # days, blue header and selection); see gui/macos_tk.py.
+        macos_tk.use_colour_ttk_theme(right)
         self._calendar = Calendar(
             right,
             selectmode="day",
