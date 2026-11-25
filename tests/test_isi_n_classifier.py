@@ -382,7 +382,7 @@ def test_xlsx_change_report_highlights_changed_and_new_cells(tmp_path):
     xlsx_dir = tmp_path / "reports"
     _, _, stats = generate_redcap_import(
         py_df, rc_export, dict_csv, template_csv, tmp_path,
-        xlsx_report_dir=xlsx_dir,
+        xlsx_report_dir=xlsx_dir, overwrite=True,   # a stored value is corrected
     )
 
     assert "xlsx_report_path" in stats

@@ -46,6 +46,34 @@ def cycle_count_lines(report: dict) -> str:
     return text
 
 
+def tms_testing_lines(report: dict) -> str:
+    """Status-line text for the TMS Testing form the export wrote, or ""."""
+    if not report:
+        return ""
+    text = (
+        f"\nTMS Testing form: {report.get('visits', 0)} visits read, "
+        f"{report.get('rows_written', 0)} rows written "
+        f"({report.get('cells_filled', 0)} fields filled, "
+        f"{report.get('cells_changed', 0)} corrected)."
+    )
+    if not report.get("mem_folder"):
+        text += "\nTMS Testing notes / cycles / exploratory measures left blank: no MEM folder set."
+    for item in report.get("several_rows") or []:
+        text += (
+            f"\nTMS Testing left for manual entry: record {item['record_id']} "
+            f"{item['date']} has several REDCap rows."
+        )
+    unmapped = report.get("unmapped") or []
+    if unmapped:
+        text += f"\n{len(unmapped)} TMS Testing detail(s) the form has no option for (see warnings)."
+    if report.get("not_in_dictionary"):
+        text += (
+            "\nTMS Testing fields not in the data dictionary, not written: "
+            + ", ".join(report["not_in_dictionary"])
+        )
+    return text
+
+
 class RedcapPanel(ctk.CTkFrame):
     """GUI frame for generating a REDCap import CSV."""
 
@@ -78,7 +106,10 @@ class RedcapPanel(ctk.CTkFrame):
         self._save_export = BooleanVar(value=False)
         self._save_xlsx = BooleanVar(value=False)
 
-        # Option: include new participants not yet in the REDCap export
+        # Options: overwrite what REDCap already holds (greyed out until a
+        # REDCap data export is found in the data directory), and add rows
+        # for participants not yet in the REDCap export.
+        self._overwrite = BooleanVar(value=False)
         self._include_new_ids = BooleanVar(value=False)
 
         # State
@@ -155,17 +186,34 @@ class RedcapPanel(ctk.CTkFrame):
             self._save_xlsx,
         )
 
-        # Toggle: include new participants (not yet in REDCap)
+        # Toggles: overwrite existing REDCap values; include new participants
         options = ctk.CTkFrame(self, fg_color="transparent")
         options.grid(row=row, column=0, sticky="ew", padx=PAD_X, pady=(0, PAD_Y))
         options.grid_columnconfigure(1, weight=1)
+
+        self._overwrite_switch = ctk.CTkSwitch(
+            options,
+            text="Overwrite values already in REDCap",
+            variable=self._overwrite,
+            font=FONT_BODY,
+        )
+        self._overwrite_switch.grid(row=0, column=0, sticky="w")
+        self._overwrite_hint = ctk.CTkLabel(
+            options,
+            text="",
+            font=FONT_SMALL,
+            text_color=DISABLED_FG,
+            anchor="w",
+            wraplength=600,
+        )
+        self._overwrite_hint.grid(row=1, column=0, sticky="w", pady=(2, PAD_Y))
 
         ctk.CTkSwitch(
             options,
             text="Include new participants (not yet in REDCap)",
             variable=self._include_new_ids,
             font=FONT_BODY,
-        ).grid(row=0, column=0, sticky="w")
+        ).grid(row=2, column=0, sticky="w")
 
         ctk.CTkLabel(
             options,
@@ -177,8 +225,11 @@ class RedcapPanel(ctk.CTkFrame):
             text_color=DISABLED_FG,
             anchor="w",
             wraplength=600,
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ).grid(row=3, column=0, sticky="w", pady=(2, 0))
         row += 1
+
+        self._data_var.trace_add("write", lambda *_: self._refresh_overwrite_state())
+        self._refresh_overwrite_state()
 
         # Progress bar (hidden)
         self._progress = ctk.CTkProgressBar(self._footer, mode="indeterminate")
@@ -275,6 +326,26 @@ class RedcapPanel(ctk.CTkFrame):
         return row
 
     # ── Browse ────────────────────────────────────────────
+
+    def _refresh_overwrite_state(self) -> None:
+        """Enable the overwrite switch only when a REDCap data export is present.
+
+        Without a REDCap data frame there is nothing to overwrite, so the
+        switch is greyed out and off; the export then fills blanks only.
+        """
+        if self._controller.redcap_data_available(self._data_var.get()):
+            self._overwrite_switch.configure(state="normal")
+            self._overwrite_hint.configure(
+                text="Off: fill only the cells REDCap has nothing in. "
+                     "On: also correct values that differ from the parsed files."
+            )
+        else:
+            self._overwrite.set(False)
+            self._overwrite_switch.configure(state="disabled")
+            self._overwrite_hint.configure(
+                text="Greyed out: no REDCap data export (SNBR_DATA_<date>.csv) "
+                     "found in the REDCap Data Directory."
+            )
 
     def _browse_dir(self, var: StringVar):
         initial = var.get().strip() or None
@@ -394,12 +465,13 @@ class RedcapPanel(ctk.CTkFrame):
         self._status_label.configure(text_color=DISABLED_FG)
 
         include_new_ids = bool(self._include_new_ids.get())
+        overwrite = bool(self._overwrite.get())
         xlsx_dir = self._xlsx_var.get().strip() or None
         thread = threading.Thread(
             target=self._generate_worker,
             args=(
                 data_dir, dict_dir, template_dir, export_dir,
-                include_new_ids, xlsx_dir,
+                include_new_ids, xlsx_dir, overwrite,
             ),
             daemon=True,
         )
@@ -407,7 +479,7 @@ class RedcapPanel(ctk.CTkFrame):
 
     def _generate_worker(
         self, data_dir, dict_dir, template_dir, export_dir,
-        include_new_ids, xlsx_dir,
+        include_new_ids, xlsx_dir, overwrite=False,
     ):
         try:
             summary = self._controller.run_redcap_export(
@@ -416,6 +488,7 @@ class RedcapPanel(ctk.CTkFrame):
                 template_dir=template_dir,
                 export_dir=export_dir,
                 include_new_ids=include_new_ids,
+                overwrite=overwrite,
                 xlsx_report_dir=xlsx_dir,
             )
             self.after(0, self._on_success, summary)
@@ -447,13 +520,18 @@ class RedcapPanel(ctk.CTkFrame):
         output = summary.get("output_path", "")
         qc = summary.get("quality_checks", {})
 
+        mode = (
+            "overwrite mode: blanks filled and differing values corrected"
+            if summary.get("overwrite")
+            else "fill-only mode: blanks filled, values already in REDCap untouched"
+        )
         if rows == 0:
-            msg = "No differences found. REDCap data matches Python data."
+            msg = f"Nothing to import ({mode})."
             self._status_label.configure(text_color=SUCCESS_COLOR)
         else:
             msg = (
                 f"Generated: {rows} rows, {total} cells "
-                f"({cells_changed} changed, {cells_filled} filled blanks)"
+                f"({cells_changed} changed, {cells_filled} filled blanks); {mode}"
             )
             if output:
                 msg += f"\nSaved to: {Path(output).name}"
@@ -474,6 +552,7 @@ class RedcapPanel(ctk.CTkFrame):
             )
 
         msg += cycle_count_lines(summary.get("cycle_counts") or {})
+        msg += tms_testing_lines(summary.get("tms_testing") or {})
 
         self._status_var.set(msg)
 

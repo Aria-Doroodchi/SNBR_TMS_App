@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import re
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +30,22 @@ from parser.recording_target import (
     is_hand_muscle,
     target_label,
 )
+
+
+def target_rank(muscle) -> int:
+    """Which recording of a visit the single REDCap row stands for.
+
+    FDI first: it is the lab's core muscle, and every REDCap value entered
+    by hand for a visit that also recorded ADM or APB is the FDI one
+    (SNBR-096, 10/01/2025: files B = ADM, C = FDI; the suffix order alone
+    picked ADM and the export disagreed with every stored value). Then the
+    other hand muscles, then the rest, then rows with no muscle.
+    """
+    if pd.isna(muscle):
+        return 3
+    if str(muscle).upper() == "FDI":
+        return 0
+    return 1 if is_hand_muscle(muscle) else 2
 from parser.cycle_counts import (
     CYCLE_MEASURES,
     MEM_CYCLE_MEASURES,
@@ -36,6 +53,7 @@ from parser.cycle_counts import (
     read_mem_cycle_counts,
     read_xlsx_cycle_counts,
 )
+from parser.protocol_facts import read_protocol_facts
 from parser.xlsx_parser import tokens_in
 from processing.redcap_mapper import (
     REDCAP_CYCLE_COLS,
@@ -45,6 +63,12 @@ from processing.redcap_mapper import (
     REDCAP_RADIO_INT_COLS,
     cycles_to_redcap,
     to_redcap_dataframe,
+)
+from processing.redcap_testing import (
+    TT_EXPORT_COLS,
+    TT_INT_COLS,
+    build_testing_fields,
+    testing_changes,
 )
 
 # ---------------------------------------------------------------------------
@@ -63,6 +87,19 @@ TMS_VALUE_COLS = list(REDCAP_COLUMN_ORDER)
 
 # REDCap cortex encoding: 1 = Left, 2 = Right
 _RC_CORTEX_TO_PY = {"1": "L", "2": "R", "1.0": "L", "2.0": "R"}
+_PY_CORTEX_TO_RC = {"L": 1, "R": 2}
+
+# The REDCap field holding the stimulated cortex. It sits on the tms_values
+# form, so an empty form has it blank too; the export fills it only there.
+CORTEX_COL = "cortex"
+_TMS_VALUES_FORM = "tms_values"
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}$")
+
+# Every column an import row may carry after the keys, in output order.
+# ``cortex`` is never diffed, only filled where REDCap left it blank. The
+# TMS Testing form (tt_*) follows the TMS Values; see processing.redcap_testing.
+_TMS_TESTING_FORM = "tms_testing"
+EXPORT_VALUE_COLS = [CORTEX_COL] + TMS_VALUE_COLS + list(TT_EXPORT_COLS)
 
 # Regex to find YYYY-MM-DD in a filename
 _DATE_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -263,25 +300,285 @@ def _validate_against_template(
     return bad
 
 
+def _field_form(dict_path: Path, field: str) -> str | None:
+    """The form *field* belongs to in the data dictionary, or None."""
+    with open(dict_path, "r", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            if row.get("Variable / Field Name", "") == field:
+                return row.get("Form Name", "")
+    return None
+
+
+def _form_fields(dict_path: Path, form: str) -> set[str]:
+    """The field names the data dictionary lists on *form*."""
+    with open(dict_path, "r", encoding="utf-8-sig") as f:
+        return {
+            row["Variable / Field Name"]
+            for row in csv.DictReader(f)
+            if row.get("Form Name", "") == form
+        }
+
+
+def _restrict_to_dictionary(fields: dict, allowed: set[str]) -> tuple[dict, list[str]]:
+    """Keep only the ``tt_*`` fields the dictionary lists on tms_testing.
+
+    The dictionary decides which TMS Testing fields the project has: a field
+    it lacks (a check box option is listed under its bare name) is never
+    written, and is named once in the summary. Returns ``(fields, dropped)``.
+    """
+    dropped: set[str] = set()
+    kept: dict = {}
+    for key, derived in fields.items():
+        kept[key] = {}
+        for field, value in derived.items():
+            if field.split("___")[0] in allowed:
+                kept[key][field] = value
+            else:
+                dropped.add(field.split("___")[0])
+    return kept, sorted(dropped)
+
+
+def _visit_cortices(py_snbr: pd.DataFrame) -> dict:
+    """``{(pid, date_iso): {cortices}}`` over every recording of each visit.
+
+    Taken before the one-row-per-visit narrowing, so a visit recorded on both
+    hemispheres shows as such even though only one of its rows is exported.
+    Rows with no cortex (peripheral SR/SD, CMAP) add nothing.
+    """
+    out: dict = {}
+    for pid, date, cortex in zip(
+        py_snbr["ID"], py_snbr["date_iso"], py_snbr["cortex_py"]
+    ):
+        if pd.isna(pid) or not date:
+            continue
+        found = out.setdefault((int(pid), date), set())
+        if cortex in ("L", "R"):
+            found.add(cortex)
+    return out
+
+
+def _blank_cortex_matches(rc_df: pd.DataFrame, visit_cortices: dict) -> tuple[dict, dict]:
+    """Pair REDCap rows whose ``cortex`` is blank with a parsed visit.
+
+    ``cortex`` lives on the tms_values form, so it is blank exactly when that
+    form was never filled in, and matching on it would mean an empty form can
+    never be filled. Such a row matches when it is REDCap's only TMS row for
+    that record and date, and the parsed visit was recorded on exactly one
+    cortex. A visit recorded on both is left for manual entry: which
+    hemisphere the REDCap row stands for is the lab's call. So is a row in a
+    repeating event: the import carries no ``redcap_repeat_instance``, so two
+    instances would collapse into one import row.
+
+    Returns ``({(pid, date): (cortex, rc_index)}, report)``.
+    """
+    dated = rc_df[
+        rc_df["record_id"].notna()
+        & rc_df["tt_test_date"].str.match(_ISO_DATE)
+    ]
+    rows_per_visit = dated.groupby(["record_id", "tt_test_date"]).size()
+    matches: dict = {}
+    report = {
+        "matched": 0,
+        "both_cortices": [],
+        "several_redcap_rows": [],
+        "repeating_event": [],
+        "no_parsed_cortex": 0,
+        "no_parsed_visit": 0,
+    }
+    for idx, row in dated[dated["_cortex_py"].isna()].iterrows():
+        pid, date = int(row["record_id"]), row["tt_test_date"]
+        label = {"record_id": row["_record_key"], "date": date}
+        if pd.notna(row.get("redcap_repeat_instance")):
+            report["repeating_event"].append(label)
+            continue
+        if rows_per_visit[(row["record_id"], date)] > 1:
+            if label not in report["several_redcap_rows"]:
+                report["several_redcap_rows"].append(label)
+            continue
+        cortices = visit_cortices.get((pid, date))
+        if cortices is None:
+            report["no_parsed_visit"] += 1
+        elif not cortices:
+            report["no_parsed_cortex"] += 1
+        elif len(cortices) > 1:
+            report["both_cortices"].append(label)
+        else:
+            matches[(pid, date)] = (next(iter(cortices)), idx)
+            report["matched"] += 1
+    return matches, report
+
+
+def _blank_cortex_warnings(report: dict) -> list[str]:
+    """Plain-language warnings for blank-cortex rows that need a person."""
+    warnings: list[str] = []
+    if report.get("cortex_not_written"):
+        warnings.append(
+            f"'{CORTEX_COL}' is not a {_TMS_VALUES_FORM} field in the data "
+            f"dictionary, so it was not filled on the rows REDCap left blank."
+        )
+    for item in report.get("both_cortices", []):
+        warnings.append(
+            f"Record {item['record_id']} on {item['date']}: REDCap's cortex is "
+            f"blank and the visit was recorded on both cortices; enter it by hand."
+        )
+    for item in report.get("repeating_event", []):
+        warnings.append(
+            f"Record {item['record_id']} on {item['date']}: REDCap's cortex is "
+            f"blank and the row is in a repeating event; enter it by hand."
+        )
+    for item in report.get("several_redcap_rows", []):
+        warnings.append(
+            f"Record {item['record_id']} on {item['date']}: REDCap holds several "
+            f"TMS rows on this date and one has a blank cortex; enter it by hand."
+        )
+    return warnings
+
+
+def _testing_matches(rc_df: pd.DataFrame) -> tuple[dict, list[dict]]:
+    """``({(pid, date): rc_index}, several)`` for the TMS Testing form.
+
+    The form describes the whole visit once, whatever the cortex, so a parsed
+    visit is paired with the REDCap row holding its record and ``tt_test_date``
+    -- provided that is the only such row. A date with several rows (two arms
+    on one day) is listed in *several* and left for a person.
+    """
+    dated = rc_df[
+        rc_df["record_id"].notna() & rc_df["tt_test_date"].str.match(_ISO_DATE)
+    ]
+    matches: dict = {}
+    several: list[dict] = []
+    for (pid, date), group in dated.groupby(["record_id", "tt_test_date"]):
+        label = {"record_id": group["_record_key"].iloc[0], "date": date}
+        if len(group) > 1:
+            several.append(label)
+        elif pd.notna(group["redcap_repeat_instance"].iloc[0]) \
+                if "redcap_repeat_instance" in group.columns else False:
+            # The import carries no repeat instance; see _blank_cortex_matches.
+            several.append({**label, "repeating": True})
+        else:
+            matches[(int(pid), date)] = group.index[0]
+    return matches, several
+
+
+def _visit_testing_fields(
+    visits: pd.DataFrame,
+    wanted_keys: set,
+    mem_files: dict | None,
+    xlsx_index: dict | None,
+) -> tuple[dict, dict]:
+    """``({(pid, date): (tt values, unmapped)}, report)`` over *wanted_keys*.
+
+    *visits* holds every row of every visit (before the one-row-per-visit
+    narrowing), so both cortices and the peripheral recordings count. The
+    source files are read once each; without a MEM folder the fields that only
+    the files can give (notes, cycles, exploratory measures, operator) stay out.
+    """
+    report = {
+        "visits": 0,
+        "mem_folder": mem_files is not None,
+        "unmapped": [],
+        "unreadable_files": [],
+    }
+    fields: dict = {}
+    facts_cache: dict = {}
+    xlsx_cache: dict = {}
+    for (pid, date), rows in visits.groupby(["ID", "date_iso"], dropna=True):
+        key = (int(pid), date)
+        if key not in wanted_keys:
+            continue
+        facts = None
+        xlsx_cycles: dict = {}
+        if mem_files is not None:
+            facts = []
+            for name in _visit_source_names(rows):
+                path = mem_files.get(name)
+                if path is None:
+                    continue
+                if path not in facts_cache:
+                    facts_cache[path] = read_protocol_facts(path)
+                    if facts_cache[path] is None:
+                        report["unreadable_files"].append(name)
+                if facts_cache[path] is not None:
+                    facts.append(facts_cache[path])
+        if xlsx_index:
+            tokens = set()
+            for cell in rows["source_file"]:
+                tokens |= tokens_in(cell)
+            for token in sorted(tokens):
+                path = xlsx_index.get(token)
+                if path is None:
+                    continue
+                if path not in xlsx_cache:
+                    xlsx_cache[path] = read_xlsx_cycle_counts(path)
+                for measure, n in xlsx_cache[path].items():
+                    xlsx_cycles.setdefault(measure, n)
+        derived, unmapped = build_testing_fields(rows, facts, xlsx_cycles)
+        fields[key] = derived
+        report["visits"] += 1
+        for item in unmapped:
+            report["unmapped"].append({"record_id": int(pid), "date": date, "detail": item})
+    return fields, report
+
+
+def _visit_source_names(rows: pd.DataFrame) -> list[str]:
+    names: list[str] = []
+    for cell in rows["source_file"] if "source_file" in rows.columns else []:
+        for name in _source_names(cell):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _testing_warnings(report: dict) -> list[str]:
+    """Plain-language warnings about the TMS Testing form."""
+    warnings: list[str] = []
+    if not report.get("mem_folder"):
+        warnings.append(
+            "No MEM folder available: TMS Testing notes, cycles, exploratory "
+            "measures and operator were not read."
+        )
+    for item in report.get("several_rows", []):
+        reason = (
+            "the row is in a repeating event" if item.get("repeating")
+            else "REDCap holds several rows on this date"
+        )
+        warnings.append(
+            f"Record {item['record_id']} on {item['date']}: {reason}; "
+            f"the TMS Testing form was left for manual entry."
+        )
+    for item in report.get("unmapped", []):
+        warnings.append(
+            f"Record {item['record_id']:03d} on {item['date']}: {item['detail']} "
+            f"on the TMS Testing form; left as is."
+        )
+    for name in report.get("unreadable_files", []):
+        warnings.append(f"Could not read {name} for the TMS Testing form.")
+    return warnings
+
+
 def _validate_against_dictionary(
     import_df: pd.DataFrame,
     dict_path: Path,
 ) -> list[str]:
-    """Check that TMS value columns are in the data dictionary as tms_values."""
-    warnings: list[str] = []
-    dd_fields: set[str] = set()
-    with open(dict_path, "r", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row.get("Form Name", "") == "tms_values":
-                dd_fields.add(row["Variable / Field Name"])
+    """Check that every value column is on its form in the data dictionary.
 
-    tms_in_import = [
-        c for c in import_df.columns if c not in REQUIRED_KEY_COLS
-    ]
-    for col in tms_in_import:
-        if col not in dd_fields:
-            warnings.append(f"Column '{col}' not in tms_values data dictionary")
+    TMS value columns must be ``tms_values`` fields and the ``tt_*`` columns
+    ``tms_testing`` fields. A check box is listed in the dictionary under its
+    bare name (``tt_upper``), while the export and import spell each option
+    ``tt_upper___1``.
+    """
+    warnings: list[str] = []
+    form_of: dict[str, str] = {}
+    with open(dict_path, "r", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            form_of[row["Variable / Field Name"]] = row.get("Form Name", "")
+
+    for col in import_df.columns:
+        if col in REQUIRED_KEY_COLS:
+            continue
+        wanted = _TMS_TESTING_FORM if col in TT_EXPORT_COLS else _TMS_VALUES_FORM
+        if form_of.get(col.split("___")[0]) != wanted:
+            warnings.append(f"Column '{col}' not in {wanted} data dictionary")
 
     return warnings
 
@@ -342,7 +639,7 @@ def _write_change_report_xlsx(
                 continue
             seen.add(col)
             tms_cols_present.append(col)
-    tms_cols_present = [c for c in TMS_VALUE_COLS if c in seen]
+    tms_cols_present = [c for c in EXPORT_VALUE_COLS if c in seen]
 
     header = REQUIRED_KEY_COLS + tms_cols_present
 
@@ -443,11 +740,18 @@ def generate_redcap_import(
     output_dir: Path,
     *,
     include_new_ids: bool = False,
+    overwrite: bool = False,
     xlsx_report_dir: Path | str | None = None,
     mem_files: dict[str, Path] | None = None,
     xlsx_index: dict[str, Path] | None = None,
 ) -> tuple[pd.DataFrame, Path, dict]:
-    """Generate a REDCap import CSV with only changed TMS values.
+    """Generate a REDCap import CSV of the TMS Values and TMS Testing fields.
+
+    By default (``overwrite=False``) only cells REDCap holds **nothing** for
+    are written -- the lab's choice of 2026-10-28, while the hand entries are
+    being checked. With ``overwrite=True`` a stored value that differs from
+    the parsed one is corrected as well (TMS Values beyond the 0.01
+    tolerance; TMS Testing per ``processing.redcap_testing``).
 
     Parameters
     ----------
@@ -489,22 +793,22 @@ def generate_redcap_import(
     # single record per participant-visit, while a visit may now carry one row
     # per recording target (left FDI, right FDI, right TA...).
     #
-    # The hand recording wins. Every historical REDCap record is a hand
-    # recording, so preferring FDI/APB/ADM keeps the exported values matching
-    # what is already stored; leg recordings are simply not pushed, rather than
-    # overwriting a hand value with a leg one. Within a target, the suffix
-    # character (last char of the filename stem, e.g. "A", "B", "C") keeps the
-    # original file ordering.
+    # The hand recording wins, FDI before the other hand muscles (see
+    # target_rank). Every historical REDCap record is a hand recording, so
+    # this keeps the exported values matching what is already stored; leg
+    # recordings are simply not pushed, rather than overwriting a hand value
+    # with a leg one. Within a rank, the suffix character (last char of the
+    # filename stem, e.g. "A", "B", "C") keeps the original file ordering.
     if MUSCLE_COLUMN in py_snbr.columns:
-        py_snbr["_target_rank"] = py_snbr[MUSCLE_COLUMN].apply(
-            lambda m: 0 if is_hand_muscle(m) else (1 if pd.notna(m) else 2)
-        )
+        py_snbr["_target_rank"] = py_snbr[MUSCLE_COLUMN].apply(target_rank)
     else:
         py_snbr["_target_rank"] = 0
     py_snbr["_file_suffix"] = py_snbr["source_file"].apply(
         lambda f: Path(str(f)).stem[-1].upper() if pd.notna(f) else "Z"
     )
     dropped_targets = _non_exported_targets(py_snbr)
+    visit_cortices = _visit_cortices(py_snbr)
+    py_visits = py_snbr.copy()   # every recording, for the TMS Testing form
     py_snbr = (
         py_snbr.sort_values(["_target_rank", "_file_suffix"], ascending=True)
         .drop_duplicates(subset=["ID", "date_iso"], keep="first")
@@ -519,14 +823,32 @@ def generate_redcap_import(
     rc_df = pd.read_csv(
         redcap_data_csv, low_memory=False, dtype={"record_id": str}
     )
-    rc_df["_record_key"] = rc_df["record_id"].fillna("").astype(str).str.strip()
-    rc_df["record_id"] = pd.to_numeric(
-        rc_df["_record_key"], errors="coerce"
-    ).astype("Int64")
-    rc_df["tt_test_date"] = rc_df["tt_test_date"].astype(str).str.strip()
-    rc_df["_cortex_py"] = (
-        rc_df["cortex"].astype(str).str.strip().apply(_normalise_cortex_to_py)
-    )
+    record_key = rc_df["record_id"].fillna("").astype(str).str.strip()
+    # A REDCap export is a thousand columns wide; pandas warns about the
+    # fragmentation of adding helper columns to it, and the copy defragments.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.PerformanceWarning)
+        rc_df = rc_df.assign(
+            _record_key=record_key,
+            record_id=pd.to_numeric(record_key, errors="coerce").astype("Int64"),
+            tt_test_date=rc_df["tt_test_date"].astype(str).str.strip(),
+            _cortex_py=rc_df[CORTEX_COL].astype(str).str.strip().apply(_normalise_cortex_to_py),
+        ).copy()
+
+    # A REDCap row with a blank cortex is an unfilled tms_values form; it is
+    # matched on record + date when the visit leaves no doubt (see
+    # _blank_cortex_matches). The cortex is written back only if the
+    # dictionary puts it on tms_values: tms_testing fields are never touched.
+    blank_matches, blank_report = _blank_cortex_matches(rc_df, visit_cortices)
+    fill_cortex = _field_form(redcap_dict_csv, CORTEX_COL) == _TMS_VALUES_FORM
+    blank_report["cortex_not_written"] = bool(blank_matches) and not fill_cortex
+
+    def _blank_match(pid, date, cortex):
+        hit = blank_matches.get((pid, date))
+        return hit if hit is not None and hit[0] == cortex else None
+
+    # The TMS Testing form is per visit, whatever the cortex.
+    testing_matches, testing_several = _testing_matches(rc_df)
 
     # Cycle counts are read from files, so only for the visits the diff will
     # compare: a matching REDCap row, or a new participant when those are in.
@@ -542,6 +864,8 @@ def generate_redcap_import(
         [
             _pid(pid) is not None and (
                 (_pid(pid), d, c) in rc_keys
+                or _blank_match(_pid(pid), d, c) is not None
+                or (_pid(pid), d) in testing_matches
                 or (include_new_ids and _pid(pid) not in rc_ids)
             )
             for pid, d, c in zip(py_snbr["ID"], py_snbr["date_iso"], py_snbr["cortex_py"])
@@ -550,6 +874,26 @@ def generate_redcap_import(
         dtype=bool,
     )
     cycle_report = _attach_cycle_counts(py_snbr, wanted, mem_files, xlsx_index)
+    wanted_keys = {
+        (int(pid), d)
+        for pid, d, w in zip(py_snbr["ID"], py_snbr["date_iso"], wanted)
+        if w and pd.notna(pid) and d
+    }
+    testing_fields, testing_report = _visit_testing_fields(
+        py_visits, wanted_keys, mem_files, xlsx_index,
+    )
+    testing_fields, not_in_dictionary = _restrict_to_dictionary(
+        testing_fields, _form_fields(redcap_dict_csv, _TMS_TESTING_FORM),
+    )
+    testing_report["not_in_dictionary"] = not_in_dictionary
+    if "tt_tp_protocol" in not_in_dictionary:
+        # No TMS Testing form in this project: its missing options are moot.
+        testing_report["unmapped"] = []
+    testing_report["several_rows"] = testing_several
+    testing_report["rows_written"] = 0
+    testing_report["cells_filled"] = 0
+    testing_report["cells_changed"] = 0
+    testing_report["per_field"] = {}
 
     py_rc = to_redcap_dataframe(py_snbr)
     py_rc["_record_id"] = pd.to_numeric(
@@ -595,7 +939,11 @@ def generate_redcap_import(
         "skipped_new_ids": skipped_new_ids,
         "new_ids_added": [],
         "skipped_targets": dropped_targets,
+        "overwrite": overwrite,
+        "include_new_ids": include_new_ids,
         "cycle_counts": cycle_report,
+        "blank_cortex": blank_report,
+        "tms_testing": testing_report,
     }
 
     for _, py_row in py_rc.iterrows():
@@ -611,9 +959,21 @@ def generate_redcap_import(
             & (rc_df["_cortex_py"] == py_cortex)
         )
         rc_match = rc_df[mask]
+        blank_hit = None
+        if len(rc_match) == 0:
+            blank_hit = _blank_match(int(pid), py_date, py_cortex)
+            if blank_hit is not None:
+                rc_match = rc_df.loc[[blank_hit[1]]]
         is_new_participant = int(pid) in new_ids_detected
 
-        if len(rc_match) == 0 and not is_new_participant:
+        # The TMS Testing row: the visit's one REDCap row on this date.
+        testing_idx = testing_matches.get((int(pid), py_date))
+        testing_row = rc_df.loc[testing_idx] if testing_idx is not None else None
+        if len(rc_match) > 0 and testing_idx is not None \
+                and rc_match.index[0] != testing_idx:
+            testing_row, testing_idx = None, None
+
+        if len(rc_match) == 0 and testing_idx is None and not is_new_participant:
             continue
 
         if len(rc_match) > 0:
@@ -621,6 +981,12 @@ def generate_redcap_import(
             rc_row = rc_match.iloc[0]
             event_name = rc_row["redcap_event_name"]
             existing_key = rc_row["_record_key"]
+        elif testing_row is not None:
+            # No TMS Values row for this cortex (or none at all), but the
+            # visit's TMS Testing form can still be filled.
+            rc_row = None
+            event_name = testing_row["redcap_event_name"]
+            existing_key = testing_row["_record_key"]
         else:
             # New participant — no existing REDCap row. Emit the parsed values
             # with an empty event_name so the user can fill it before import.
@@ -632,7 +998,31 @@ def generate_redcap_import(
 
         changed: dict[str, float | int | str] = {}
         old_vals: dict[str, float | int | None] = {}
-        for col in shared_tms_cols:
+        derived = testing_fields.get((int(pid), py_date))
+        if derived and (testing_row is not None or rc_row is None):
+            tt_changed, tt_old = testing_changes(derived, testing_row, overwrite=overwrite)
+            if tt_changed:
+                testing_report["rows_written"] += 1
+            for col, value in tt_changed.items():
+                changed[col] = value
+                old_vals[col] = tt_old[col]
+                testing_report["per_field"][col] = (
+                    testing_report["per_field"].get(col, 0) + 1
+                )
+                if tt_old[col] in (None, 0):      # blank, or an unticked box
+                    testing_report["cells_filled"] += 1
+                else:
+                    testing_report["cells_changed"] += 1
+        if blank_hit is not None and fill_cortex:
+            changed[CORTEX_COL] = _PY_CORTEX_TO_RC[py_cortex]
+            old_vals[CORTEX_COL] = None
+            stats["per_column"][CORTEX_COL] = stats["per_column"].get(CORTEX_COL, 0) + 1
+            stats["cells_filled"] += 1
+        # The TMS Values diff needs a values row for this cortex, or a record
+        # REDCap has never seen. A visit matched on its TMS Testing row alone
+        # contributes nothing here.
+        values_cols = shared_tms_cols if (rc_row is not None or is_new_participant) else []
+        for col in values_cols:
             # Skip the completion gates here — they're set after the per-value
             # diff loop based on which protocols actually contributed values.
             if col in REDCAP_COMPLETION_COLS:
@@ -647,7 +1037,7 @@ def generate_redcap_import(
                 return int(round(float(v))) if is_radio_int else round(float(v), 2)
 
             if py_has and rc_has:
-                if abs(float(py_val) - float(rc_val)) > TOLERANCE:
+                if overwrite and abs(float(py_val) - float(rc_val)) > TOLERANCE:
                     changed[col] = _format(py_val)
                     old_vals[col] = _format(rc_val)
                     stats["per_column"][col] = (
@@ -705,7 +1095,11 @@ def generate_redcap_import(
             stats["rows_changed"] += 1
 
     # -- 4. Build DataFrame & deduplicate --------------------------------------
-    cycle_warnings = _cycle_count_warnings(cycle_report)
+    cycle_warnings = (
+        _cycle_count_warnings(cycle_report)
+        + _blank_cortex_warnings(blank_report)
+        + _testing_warnings(testing_report)
+    )
     if not import_rows:
         empty = pd.DataFrame(columns=REQUIRED_KEY_COLS)
         warn_list: list[str] = list(cycle_warnings)
@@ -738,12 +1132,12 @@ def generate_redcap_import(
         import_df = pd.DataFrame(merged_rows)
 
     # Final column ordering
-    tms_present = [c for c in TMS_VALUE_COLS if c in import_df.columns]
+    tms_present = [c for c in EXPORT_VALUE_COLS if c in import_df.columns]
     import_df = import_df[REQUIRED_KEY_COLS + tms_present]
 
     # Cast radio/integer columns to nullable Int64 so the CSV writes "1", not
     # "1.0" (REDCap rejects floats for radio fields).
-    for col in REDCAP_RADIO_INT_COLS:
+    for col in (*REDCAP_RADIO_INT_COLS, CORTEX_COL, *TT_INT_COLS):
         if col in import_df.columns:
             import_df[col] = pd.to_numeric(
                 import_df[col], errors="coerce"
@@ -795,8 +1189,10 @@ def generate_redcap_import(
     if bad_events:
         qc_warnings.append(f"Unknown event names: {bad_events}")
 
-    # Check no non-finite values
-    all_vals = import_df[tms_present].values.flatten()
+    # Check no non-finite values (numeric columns only: the TMS Testing
+    # notes and dates are text)
+    numeric_present = [c for c in tms_present if c not in TT_EXPORT_COLS or c in TT_INT_COLS]
+    all_vals = import_df[numeric_present].values.flatten()
     non_nan = all_vals[~pd.isna(all_vals)]
     non_finite = sum(1 for v in non_nan if not np.isfinite(float(v)))
     if non_finite:

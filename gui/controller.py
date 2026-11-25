@@ -3476,6 +3476,23 @@ class AppController:
         if to_save:
             save_defaults(**to_save)
 
+    @staticmethod
+    def redcap_data_available(data_dir: str) -> bool:
+        """Whether *data_dir* holds a date-stamped REDCap data export.
+
+        The REDCap page greys its 'overwrite' switch out until it does: there
+        is nothing to overwrite without a REDCap data frame to compare to.
+        """
+        from reports.redcap_exporter import find_latest_dated_file
+
+        if not data_dir or not data_dir.strip():
+            return False
+        try:
+            find_latest_dated_file(data_dir.strip(), "SNBR_DATA_")
+        except (FileNotFoundError, OSError):
+            return False
+        return True
+
     def run_redcap_export(
         self,
         data_dir: str,
@@ -3484,9 +3501,14 @@ class AppController:
         export_dir: str,
         *,
         include_new_ids: bool = False,
+        overwrite: bool = False,
         xlsx_report_dir: str | None = None,
     ) -> dict:
         """Generate a REDCap import CSV from the current DataFrame.
+
+        ``overwrite`` corrects values REDCap already holds; off (the default,
+        Quick Start included) fills only what is blank. ``include_new_ids``
+        adds rows for participants REDCap has never seen.
 
         Finds the latest date-stamped file in each directory, runs the
         comparison, and writes the import CSV.
@@ -3517,6 +3539,7 @@ class AppController:
             redcap_template_csv=redcap_template,
             output_dir=export_dir,
             include_new_ids=include_new_ids,
+            overwrite=overwrite,
             xlsx_report_dir=xlsx_report_dir or None,
             # Cycle counts: SICI from the source .MEM files, SICF from the
             # Qtrac Excel exports. No folder -> that pair is left blank.

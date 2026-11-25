@@ -66,6 +66,7 @@ _TSICI_FLOAT_TO_LABEL = {
     3.0: "3.0ms", 3.5: "3.5ms", 4.0: "4ms", 5.0: "5ms", 7.0: "7ms",
 }
 
+TSICI_BLOCK_MARKER = "!T-SICIvISI(%RMT)(Parallel)"
 TSICF_BLOCK_MARKER = "!T-SICFvISI(%RMT)(Parallel)"
 A_SICI_BLOCK_MARKER = "!A-SICIvISI(rel)"
 ASICF_BLOCK_MARKER = "!A-SICFvISI(rel)"
@@ -184,8 +185,10 @@ def _extract_tms_coil(stripped: str) -> str | None:
     """Extract the TMS coil model from a 'TMS Coil:' header line.
 
     The MEM file encodes it like ``TMS Coil:\tMagStim D70^2``.  We return one
-    of the canonical labels ``"D70^2"``, ``"D70"``, or ``"DCC"`` so that
-    downstream code can map the string to a REDCap radio option code.
+    of the canonical labels ``"D70^2"``, ``"D70"``, ``"DCC"`` (the double-cone
+    coil, which Qtrac spells ``MagStim Double Cone``) or ``"90mm"`` (the
+    circular coil) so that downstream code can map the string to a REDCap
+    radio option code.
     """
     match = re.search(r"TMS Coil:\s*(.+?)\s*$", stripped)
     if not match:
@@ -196,8 +199,11 @@ def _extract_tms_coil(stripped: str) -> str | None:
         return "D70^2"
     if re.search(r"\bD70\b", text):
         return "D70"
-    if "DCC" in text.upper():
+    upper = text.upper()
+    if "DCC" in upper or "DOUBLE CONE" in upper:
         return "DCC"
+    if re.search(r"\b90\s*MM\b", upper):
+        return "90mm"
     return None
 
 
@@ -330,6 +336,27 @@ def _extract_waveform_block_values(
         return extracted
 
     return extracted
+
+
+def _extract_tsici_waveform_values(lines: list[str]) -> dict[str, float]:
+    """T-SICI from the ``!T-SICIvISI(%RMT)(Parallel)`` waveform block.
+
+    The fallback for files whose EXTRA VARIABLES carry no ``T-SICI(70%)Xms``
+    lines.  The block holds the threshold as %RMT (``2.5  89.3``), which is the
+    extra-variable delta plus 100 (``T-SICI(70%)2.5ms = -10.7``) -- the two
+    agree on every file of the share holding both -- so the delta is taken
+    back out and stored through the same adjustment as the lines.
+    """
+    extracted = _extract_waveform_block_values(
+        lines,
+        TSICI_BLOCK_MARKER,
+        [_normalize_decimal_isi_label(isi) for isi in _TSICI_FLOAT_TO_LABEL],
+        lambda value: _adjust_tsici_value(value - 100.0),
+    )
+    return {
+        _TSICI_FLOAT_TO_LABEL[float(label[:-2])]: value
+        for label, value in extracted.items()
+    }
 
 
 def _assign_waveform_values(
@@ -502,6 +529,12 @@ def parse_mem_file(filepath: str | Path) -> dict:
             _parse_header_field(stripped, record)
         elif current_section == "extra_vars":
             _parse_extra_vars_line(stripped, record)
+
+    # T-SICI waveform block, only when EXTRA VARIABLES listed no T-SICI line
+    if all(record[f"T_SICI_{isi}"] is None for isi in TSICI_ISIS):
+        _assign_waveform_values(
+            record, "T_SICI", _extract_tsici_waveform_values(lines),
+        )
 
     # Waveform blocks (T-SICF, A-SICI, A-SICF)
     _assign_waveform_values(

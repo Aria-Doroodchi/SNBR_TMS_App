@@ -158,12 +158,13 @@ def _world(tmp_path, *, tsici="(n=8)", asici="(n=3)", rc_extra=None, xlsx=True):
     return py_df, rc_export, dict_csv, template_csv, {mem.name: mem}, xlsx_index
 
 
-def _export(tmp_path, **kwargs):
+def _export(tmp_path, overwrite=False, **kwargs):
     from reports.redcap_exporter import generate_redcap_import
 
     py_df, rc, dd, tpl, mem_files, xlsx_index = _world(tmp_path, **kwargs)
     import_df, path, summary = generate_redcap_import(
         py_df, rc, dd, tpl, tmp_path / "out", mem_files=mem_files, xlsx_index=xlsx_index,
+        overwrite=overwrite,
     )
     return import_df, path, summary
 
@@ -185,7 +186,9 @@ def test_all_four_counts_reach_the_import(tmp_path):
     assert summary["quality_checks"]["status"] == "PASS"
 
 
-def test_tms_testing_fields_are_never_written(tmp_path):
+def test_tms_testing_fields_the_dictionary_lacks_are_never_written(tmp_path):
+    """This world's dictionary lists only tt_operator on tms_testing, which the
+    export does not derive, so no tt_* column may appear."""
     import_df, _, _ = _export(tmp_path)
     assert "tt_operator" not in import_df.columns
     assert set(import_df.columns) - {"record_id", "redcap_event_name"} <= set(
@@ -201,9 +204,9 @@ def test_no_excel_export_leaves_sicf_blank(tmp_path):
     assert any("Excel" in w for w in summary["quality_checks"]["warnings"])
 
 
-def test_a_differing_redcap_value_is_overwritten(tmp_path):
+def test_a_differing_redcap_value_is_overwritten_in_overwrite_mode(tmp_path):
     import_df, _, summary = _export(
-        tmp_path, tsici="(n=10)", rc_extra={"t_sici_p_cycles_n": "6"},
+        tmp_path, tsici="(n=10)", rc_extra={"t_sici_p_cycles_n": "6"}, overwrite=True,
     )
     assert import_df.iloc[0]["t_sici_p_cycles_n"] == 10
     assert summary["per_column"]["t_sici_p_cycles_n"] == 1
