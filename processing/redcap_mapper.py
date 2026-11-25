@@ -23,6 +23,7 @@ import pandas as pd
 from parser.mem_parser import (
     A_SICI_ISIS,
     ASICF_ISIS,
+    CMAP_BP_COLUMN,
     CSP_RMT_LEVELS,
     TSICI_ISIS,
     TSICF_ISIS,
@@ -192,6 +193,9 @@ _INTERNAL_ONLY_COLUMNS = (
     # cohort averages (see processing.cohort_filters); REDCap has no field
     # for it.
     + ["Study", "Subject_type", HANDEDNESS_COLUMN, "source_file"]
+    # The baseline-to-peak CMAP goes to the TMS Testing form's localization
+    # block (tt_local_site_cmapN, processing.redcap_testing), not tms_values.
+    + [CMAP_BP_COLUMN]
 )
 
 # Completion-gate yesno fields on the tms_values form. REDCap branching

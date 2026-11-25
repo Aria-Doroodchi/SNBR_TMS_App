@@ -16,6 +16,7 @@ env/
 build/
 dist/
 dist_macos/
+build_macos/
 
 # ── User-specific settings (machine paths, email, exclusions) ──
 core/saved_defaults.json

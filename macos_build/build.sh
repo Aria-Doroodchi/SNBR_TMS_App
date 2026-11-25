@@ -17,6 +17,9 @@ SPEC_FILE="${SCRIPT_DIR}/SNBR_TMS_App_macos.spec"
 #   Windows:  build/         dist/         (default PyInstaller paths)
 #   macOS:    build_macos/   dist_macos/
 DIST_DIR="${PROJECT_DIR}/dist_macos"
+# The interpreter to build with; override with e.g.
+#   PYTHON=/path/to/venv/bin/python ./macos_build/build.sh
+PYTHON="${PYTHON:-python3}"
 WORK_DIR="${PROJECT_DIR}/build_macos"
 
 echo "============================================"
@@ -33,13 +36,13 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "ERROR: python3 not found on PATH." >&2
+if ! command -v "${PYTHON}" >/dev/null 2>&1; then
+    echo "ERROR: ${PYTHON} not found." >&2
     exit 1
 fi
 
 # Confirm Tk is available (missing Tk is the #1 cause of failed Mac builds).
-if ! python3 -c "import tkinter; tkinter.Tcl()" >/dev/null 2>&1; then
+if ! "${PYTHON}" -c "import tkinter; tkinter.Tcl()" >/dev/null 2>&1; then
     cat >&2 <<'EOF'
 ERROR: Tk is not available in this Python install.
        Homebrew's python sometimes ships without Tk.
@@ -56,9 +59,9 @@ fi
 # ---------------------------------------------------------------------------
 cd "${PROJECT_DIR}"
 echo "Installing requirements..."
-python3 -m pip install --upgrade pip
-python3 -m pip install -r requirements.txt
-python3 -m pip install pyinstaller
+"${PYTHON}" -m pip install --upgrade pip
+"${PYTHON}" -m pip install -r requirements.txt
+"${PYTHON}" -m pip install pyinstaller
 echo
 
 # ---------------------------------------------------------------------------
@@ -70,7 +73,7 @@ mkdir -p "${DIST_DIR}"
 echo
 
 echo "Running PyInstaller..."
-python3 -m PyInstaller \
+"${PYTHON}" -m PyInstaller \
     --clean --noconfirm \
     --distpath "${DIST_DIR}" \
     --workpath "${WORK_DIR}" \

@@ -30,13 +30,15 @@ Write policy (every rule the lab's choice, 2026-10-28):
   otherwise, the other options of a choice group then unticked.
 * **Free text** (the QZD-file notes, ``tt_upper_oth``, the operator) is
   filled only when blank: a coordinator's note is never overwritten.
-* **The localization block** (site / side / CMAP / another site) is never
-  derived. Measured against the REDCap entries it turned out to record the
-  hotspot / CMAP localization done on **both** hands before the TMS run,
-  not the TMS recording targets: 150 of 273 entries list a second site
-  while far fewer visits were stimulated on both cortices, and the side
-  order is the coordinator's. Were it ever derived, ``testing_changes``
-  writes it as a whole and only when every one of its fields is blank.
+* **The localization block** (site / side / CMAP / another site) is derived
+  only from the baseline-to-peak CMAP the operator writes into the ``.MEM``
+  (``CMAP(baseline/peak)(mV) = n``, column ``CMAP_baseline_peak_mV``): one
+  site per recording (muscle + side) that carries a value. With no such
+  line nothing in the block is derived. ``testing_changes`` writes the
+  block as a whole only when every one of its fields is blank; when the
+  coordinator already entered sites, only the **CMAP** of the site with the
+  same side (and muscle, when the site names one) is filled — when blank,
+  or corrected in overwrite mode. A site never entered is never added.
 * ``tt_done`` (was it *successfully* completed), the reasons, the ``_no``
   notes and ``tt_test_date`` (the match key) are never written.
 """
@@ -61,7 +63,8 @@ from parser.protocol_facts import (
     EXPLORATORY_T_LICI,
     EXPLORATORY_T_SICI_VS_CS,
 )
-from parser.recording_target import HAND_MUSCLES, MUSCLE_COLUMN
+from parser.mem_parser import CMAP_BP_COLUMN
+from parser.recording_target import HAND_MUSCLES, MUSCLE_COLUMN, SIDE_COLUMN
 from parser.xlsx_parser import acquisition_token
 
 # ---------------------------------------------------------------------------
@@ -159,6 +162,7 @@ TT_EXPORT_COLS: list[str] = (
     + ["tt_upper_oth", "tt_upper_coil", "tt_lower_yn"]
     + [_checkbox("tt_lower", c) for c in _PRESENCE_GROUPS["tt_lower"]]
     + ["tt_lower_oth", "tt_lower_coil"]
+    + list(LOCALIZATION_FIELDS)
     + [_checkbox("tt_tp_protocol", c) for c in _PRESENCE_GROUPS["tt_tp_protocol"]]
 )
 for _measure in ("T_SICI", "T_SICF", "A_SICI", "A_SICF"):
@@ -315,7 +319,21 @@ def build_testing_fields(
         else:
             unmapped.append(f"coil {coil!r} has no {field} option")
 
-    # (The localization block is not derived; see the module docstring.)
+    # -- localization: the CMAP written into the .MEM ----------------------
+    sites = _cmap_sites(rows)
+    if len(sites) > MAX_SITES:
+        unmapped.append(
+            f"{len(sites)} recordings carry a CMAP; the form holds {MAX_SITES}"
+        )
+    sites = sites[:MAX_SITES]
+    for i, (muscle, side, value) in enumerate(sites, start=1):
+        if muscle:
+            out[f"tt_local_site{i}"] = muscle
+        if side in SIDE_CODE:
+            out[f"tt_local_site_side{i}"] = SIDE_CODE[side]
+        out[f"tt_local_site_cmap{i}"] = format_cmap(value)
+        if i < MAX_SITES:
+            out[f"tt_local_site_add{i}"] = 1 if i < len(sites) else 0
 
     # -- core protocols ------------------------------------------------------
     ran: dict[str, list[str]] = {m: [] for m in CORE_MEASURES}
@@ -417,6 +435,46 @@ def build_testing_fields(
     return out, unmapped
 
 
+# Side radio of the localization block.
+SIDE_CODE = {"L": 1, "R": 2}
+_CONTRALATERAL = {"L": "R", "R": "L"}
+
+
+def format_cmap(value) -> str:
+    """A CMAP amplitude as the coordinators type it: ``8.2``, ``10``, ``0.15``."""
+    return f"{round(float(value), 2):g}"
+
+
+def _cmap_sites(rows: pd.DataFrame) -> list[tuple[str | None, str | None, float]]:
+    """``(muscle, side, CMAP mV)`` per recording of the visit holding a CMAP.
+
+    The side is the recorded side, else the side contralateral to the
+    stimulated cortex. One entry per muscle + side, the first value kept,
+    in file order.
+    """
+    if CMAP_BP_COLUMN not in rows.columns:
+        return []
+    ordered = rows.sort_values("source_file", na_position="last") if "source_file" in rows.columns else rows
+    sites: list[tuple[str | None, str | None, float]] = []
+    seen: set = set()
+    for _, row in ordered.iterrows():
+        value = pd.to_numeric(row.get(CMAP_BP_COLUMN), errors="coerce")
+        if pd.isna(value):
+            continue
+        muscle = _clean(row.get(MUSCLE_COLUMN))
+        muscle = muscle.upper() if muscle else None
+        side = _clean(row.get(SIDE_COLUMN))
+        side = side.upper()[:1] if side else None
+        if side not in SIDE_CODE:
+            side = _CONTRALATERAL.get(_clean(row.get("Stimulated_cortex")) or "")
+        key = (muscle, side)
+        if key in seen:
+            continue
+        seen.add(key)
+        sites.append((muscle, side, float(value)))
+    return sites
+
+
 def _source_names(rows: pd.DataFrame) -> list[str]:
     names: list[str] = []
     if "source_file" not in rows.columns:
@@ -493,6 +551,8 @@ def testing_changes(derived: dict, rc_row, *, overwrite: bool = False) -> tuple[
         group for group, codes in _CHOICE_GROUPS.items()
         if any(_rc_int(get(_checkbox(group, c))) == 1 for c in codes)
     }
+    if localization_in_use:
+        _fill_site_cmaps(derived, get, changed, old, overwrite)
     for field, value in derived.items():
         if field in LOCALIZATION_FIELDS and localization_in_use:
             continue
@@ -534,3 +594,46 @@ def testing_changes(derived: dict, rc_row, *, overwrite: bool = False) -> tuple[
                 changed[field] = 0
                 old[field] = 1
     return changed, old
+
+
+def _fill_site_cmaps(derived: dict, get, changed: dict, old: dict, overwrite: bool) -> None:
+    """Put each derived CMAP on the coordinator's site with the same side.
+
+    Used when REDCap's localization block is already filled in. A site
+    matches on its side radio; when the site's text names a muscle it must
+    be the recording's muscle too. The CMAP is written when the site's is
+    blank, or (overwrite) when it differs by more than 0.01 mV.
+    """
+    used: set[int] = set()
+    for i in range(1, MAX_SITES + 1):
+        cmap = derived.get(f"tt_local_site_cmap{i}")
+        side = derived.get(f"tt_local_site_side{i}")
+        if cmap is None or side is None:
+            continue
+        muscle = (derived.get(f"tt_local_site{i}") or "").upper()
+        best = None
+        for j in range(1, MAX_SITES + 1):
+            if j in used or _rc_int(get(f"tt_local_site_side{j}")) != int(side):
+                continue
+            text = (_clean(get(f"tt_local_site{j}")) or "").upper()
+            names_muscle = bool(re.search(r"\b(FDI|APB|ADM|TA)\b", text))
+            if muscle and names_muscle and not re.search(rf"\b{re.escape(muscle)}\b", text):
+                continue
+            best = j
+            break
+        if best is None:
+            continue
+        used.add(best)
+        field = f"tt_local_site_cmap{best}"
+        current = _clean(get(field))
+        if current is None:
+            changed[field] = cmap
+            old[field] = None
+        elif overwrite:
+            try:
+                differs = abs(float(current.replace(",", ".")) - float(cmap)) > 0.01
+            except ValueError:
+                differs = True
+            if differs:
+                changed[field] = cmap
+                old[field] = current

@@ -77,6 +77,62 @@ _SECTION_WAVEFORMS = "EXTRA WAVEFORMS"
 
 _TSICI_GENERIC_PATTERN = re.compile(r"^T-SICI\(70%\)([\d.]+)ms\s*=\s*([-\d.]+)")
 
+# The baseline-to-peak CMAP amplitude the operator records in the .MEM, on a
+# line of its own (or inside the Comments: line):
+#     CMAP(baseline/peak)(mV) = 8.2
+# It is the CMAP of the recorded muscle, measured during the TMS session.
+CMAP_BP_COLUMN = "CMAP_baseline_peak_mV"
+_CMAP_BP_PATTERN = re.compile(
+    r"CMAP\s*\(\s*baseline\s*/\s*peak\s*\)\s*\(\s*mV\s*\)\s*[=:]\s*"
+    r"([-+]?\d+(?:[.,]\d+)?|[-+]?[.,]\d+)",
+    re.IGNORECASE,
+)
+
+
+# Qtrac's clinical-variables template. Pasted in unfilled, every field reads
+# "= 1" (SNBR-138-TH2C60223A.MEM: Height(cm) = 1, Weight(kg) = 1, DML(ms) = 1,
+# CMAP(baseline/peak)(mV) = 1 ...), so a CMAP of 1 there is a placeholder.
+_TEMPLATE_FIELD_PATTERN = re.compile(
+    r"^\s*(Height\(cm\)|Weight\(kg\)|CMAP\(peak/peak\)\(mV\)|DML\(ms\)|"
+    r"F-wave_latency\(ms\)|Spinal_latency\(ms\)|Cortical_latency\([a-z]+\)\(ms\)|"
+    r"MRC_strength\(0-5\)|Wasting\(0-3\)|Reflexes\(0-5\)|MScan MUNE)\s*=\s*(\S*)",
+    re.IGNORECASE,
+)
+_MIN_TEMPLATE_FIELDS = 3
+
+
+def _unfilled_template(lines) -> bool:
+    """Whether the file holds the clinical template with every field at 1."""
+    values = [m.group(2) for m in map(_TEMPLATE_FIELD_PATTERN.match, lines) if m]
+    if len(values) < _MIN_TEMPLATE_FIELDS:
+        return False
+    try:
+        return all(float(v.replace(",", ".")) == 1.0 for v in values)
+    except ValueError:
+        return False
+
+
+def extract_cmap_baseline_peak(lines) -> float | None:
+    """The value of the first ``CMAP(baseline/peak)(mV) = n`` line, or ``None``.
+
+    Spacing and case are forgiven and a decimal comma is read as a point. A
+    line with no number after the ``=`` is not a value, nor is the ``1`` of
+    Qtrac's clinical template pasted in unfilled (:func:`_unfilled_template`).
+    """
+    lines = list(lines)
+    for line in lines:
+        match = _CMAP_BP_PATTERN.search(line)
+        if match:
+            try:
+                value = float(match.group(1).replace(",", "."))
+            except ValueError:
+                return None
+            if value == 1.0 and _unfilled_template(lines):
+                return None
+            return value
+    return None
+
+
 # CSP RMT levels -- needed for building the full output schema
 CSP_RMT_LEVELS = ["80", "100", "120", "140", "160"]
 
@@ -95,7 +151,7 @@ def output_column_order() -> list[str]:
         + [f"A_SICI_{isi}" for isi in A_SICI_ISIS] + ["A_SICI_avg"]
         + [f"A_SICF_{isi}" for isi in ASICF_ISIS] + ["A_SICF_avg"]
         + ["T_SICI_isi_n", "T_SICF_isi_n", "A_SICI_isi_n", "A_SICF_isi_n"]
-        + ["TMS_coil"]
+        + ["TMS_coil", CMAP_BP_COLUMN]
         + [SR_MAX_COLUMN]
         + [SD_RHEOBASE_COLUMN, SD_TAU_COLUMN]
         + [SR_CURVE_COLUMN, SD_POINTS_COLUMN]
@@ -132,6 +188,7 @@ def initialize_record() -> dict:
         "A_SICI_isi_n": None,
         "A_SICF_isi_n": None,
         "TMS_coil": None,
+        CMAP_BP_COLUMN: None,
         SR_MAX_COLUMN: None,
         SD_RHEOBASE_COLUMN: None,
         SD_TAU_COLUMN: None,
@@ -553,6 +610,10 @@ def parse_mem_file(filepath: str | Path) -> dict:
             lines, ASICF_BLOCK_MARKER, ASICF_ISIS, float,
         ),
     )
+
+    # Baseline-to-peak CMAP of the recorded muscle (may sit anywhere in the
+    # file, the Comments: line included).
+    record[CMAP_BP_COLUMN] = extract_cmap_baseline_peak(lines)
 
     # Stimulus-response block (peripheral nerve-excitability files). The
     # reference Max CMAP amplitude is stored as a scalar; the full recruitment

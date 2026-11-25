@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from parser.mem_parser import CMAP_BP_COLUMN
 from parser.recording_target import (
     MUSCLE_COLUMN,
     SIDE_COLUMN,
@@ -274,6 +275,34 @@ def _recording_targets_text(rows: pd.DataFrame) -> str:
     return ", ".join(labels) if labels else "Unknown"
 
 
+CMAP_REPORT_LABEL = "CMAP (baseline/peak)"
+
+
+def _cmap_text(rows: pd.DataFrame | None) -> str:
+    """The visit's baseline-to-peak CMAP, e.g. ``"8.2 mV"``.
+
+    Read from the ``CMAP(baseline/peak)(mV) = n`` line of the ``.MEM``. When
+    several recordings carry one, each is named by its target
+    (``"Right FDI 8.2 mV, Left FDI 7.9 mV"``). ``"Not recorded"`` otherwise.
+    """
+    if rows is None or CMAP_BP_COLUMN not in rows.columns:
+        return "Not recorded"
+    entries: list[tuple[str, str]] = []
+    for _, row in rows.iterrows():
+        value = pd.to_numeric(row.get(CMAP_BP_COLUMN), errors="coerce")
+        if pd.isna(value):
+            continue
+        label = target_label(row.get(MUSCLE_COLUMN), row.get(SIDE_COLUMN)) if MUSCLE_COLUMN in rows.columns else ""
+        text = f"{round(float(value), 2):g} mV"
+        if (label, text) not in entries:
+            entries.append((label, text))
+    if not entries:
+        return "Not recorded"
+    if len(entries) == 1:
+        return entries[0][1]
+    return ", ".join(f"{label} {text}".strip() for label, text in entries)
+
+
 def _latest_non_missing_stimulated_cortex(rows: pd.DataFrame) -> str:
     if "Stimulated_cortex" not in rows.columns:
         return "Unknown"
@@ -317,7 +346,7 @@ def _build_visit_table_rows(visit_summary: pd.DataFrame) -> list[list[str]]:
 
 def _build_summary_figure(
     participant_label, participant_rows, visit_summary, visit_timeline,
-    anchor_date_text, all_participant_rows=None,
+    anchor_date_text, all_participant_rows=None, cmap_text=None,
 ):
     """Build the page-1 figure: demographics block + visit table.
 
@@ -363,13 +392,14 @@ def _build_summary_figure(
         ("Sex", sex),
         ("Stimulated Cortex", cortex),
         ("Recorded muscle(s)", _recording_targets_text(target_rows)),
+        (CMAP_REPORT_LABEL, cmap_text if cmap_text is not None else _cmap_text(None)),
         ("Visit count", str(visit_count)),
         ("Comparison visit", anchor_date_text),
         ("Date generated", generation_date_string()),
     ]
 
     top = 0.82
-    line_step = 0.088
+    line_step = 0.08
     label_x = 0.0
     value_x = 0.32
     for i, (label, value) in enumerate(field_rows):
@@ -489,6 +519,21 @@ def _build_summary_figure_no_dates(participant_label, participant_rows):
     )
     fig.subplots_adjust(top=0.96, bottom=0.07, left=0.06, right=0.97)
     return fig
+
+
+def _raw_visit_rows(data_df, participant_id, visit_date) -> pd.DataFrame | None:
+    """One visit's rows of the caller's raw frame (before normalisation).
+
+    ``load_mem_dataframe`` keeps only the legacy schema, which has neither the
+    CMAP column nor the recording target, so the cover reads them from here.
+    """
+    if data_df is None or visit_date is None or "ID" not in data_df.columns:
+        return None
+    ids = pd.to_numeric(data_df["ID"], errors="coerce")
+    mask = ids == pd.to_numeric(participant_id, errors="coerce")
+    if "Date" in data_df.columns:
+        mask &= data_df["Date"].astype(str).str.strip() == str(visit_date)
+    return data_df[mask]
 
 
 def _build_message_figure(title: str, message: str):
@@ -1082,7 +1127,7 @@ def build_header_only_figure(
     """Build a standalone patient-info figure for the letterhead page.
 
     Fields displayed (in order): Study, Patient ID, Patient type, Age, Sex,
-    Stimulated Cortex, Recorded muscle(s).
+    Stimulated Cortex, Recorded muscle(s), CMAP (baseline/peak).
 
     This is used by the GUI workflow — it is placed on page 1 beneath the
     institutional letterhead banner.  The figure is sized for portrait
@@ -1119,6 +1164,7 @@ def build_header_only_figure(
         ("Sex", sex),
         ("Stimulated Cortex", cortex),
         ("Recorded muscle(s)", _recording_targets_text(participant_rows)),
+        (CMAP_REPORT_LABEL, _cmap_text(participant_rows)),
         ("Date generated", generation_date_string()),
     ]
 
@@ -1830,6 +1876,7 @@ def build_report_figures(
             "summary",
             _build_summary_figure(
                 plabel, p_rows, visit_sum, visit_tl, anchor, all_participant_rows,
+                cmap_text=_cmap_text(_raw_visit_rows(data_df, resolved_id, anchor)),
             )
             if has_valid_dates
             else _build_summary_figure_no_dates(plabel, all_participant_rows),

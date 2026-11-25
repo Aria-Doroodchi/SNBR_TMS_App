@@ -181,7 +181,7 @@ def _facts(**kwargs) -> dict:
     return protocol_facts(_mem(**kwargs), name)
 
 
-def test_the_tested_side_and_coil_follow_the_recordings_and_localization_is_not_derived():
+def test_the_tested_side_and_coil_follow_the_recordings_and_no_cmap_means_no_localization():
     rows = pd.DataFrame([_row("L", "FDI", "R"), _row("R", "FDI", "L", token=TOKEN_B)])
     out, unmapped = build_testing_fields(rows, [_facts()])
     assert out["tt_yn"] == 1 and out["tt_date"] == VISIT_DATE_ISO
@@ -189,8 +189,93 @@ def test_the_tested_side_and_coil_follow_the_recordings_and_localization_is_not_
     assert out["tt_upper_coil"] == 1
     assert "tt_lower_yn" not in out
     assert not set(out) & set(LOCALIZATION_FIELDS)
-    assert not any(c in LOCALIZATION_FIELDS for c in TT_EXPORT_COLS)
+    assert set(LOCALIZATION_FIELDS) <= set(TT_EXPORT_COLS)
     assert unmapped == []
+
+
+# ---------------------------------------------------------------------------
+# The CMAP line -> the localization block
+# ---------------------------------------------------------------------------
+
+def test_the_cmap_line_is_read_from_the_mem():
+    from parser.mem_parser import CMAP_BP_COLUMN, extract_cmap_baseline_peak, parse_mem_file
+    assert extract_cmap_baseline_peak(["CMAP(baseline/peak)(mV) = 8.2"]) == 8.2
+    assert extract_cmap_baseline_peak([" cmap (Baseline / Peak) (mV)=10,5 "]) == 10.5
+    assert extract_cmap_baseline_peak(["Comments: TSICI CMAP(baseline/peak)(mV) = 6"]) == 6.0
+    assert extract_cmap_baseline_peak(["CMAP(baseline/peak)(mV) = nnn"]) is None
+    assert extract_cmap_baseline_peak(["Max CMAP 1ms (mV) = 9"]) is None
+
+
+def test_the_unfilled_clinical_template_is_not_a_cmap():
+    """SNBR-138-TH2C60223A.MEM: Qtrac's template pasted in, every field at 1."""
+    from parser.mem_parser import extract_cmap_baseline_peak
+    template = ["Height(cm) = 1", "Weight(kg) = 1", "CMAP(baseline/peak)(mV) = 1",
+                "CMAP(peak/peak)(mV) = 1", "DML(ms) = 1", "MRC_strength(0-5) = 1",
+                "MScan MUNE = 1"]
+    assert extract_cmap_baseline_peak(template) is None
+    # A template someone filled in is read.
+    filled = [l.replace("Height(cm) = 1", "Height(cm) = 178") for l in template]
+    assert extract_cmap_baseline_peak(filled) == 1.0
+    filled = [l.replace("(baseline/peak)(mV) = 1", "(baseline/peak)(mV) = 9.3") for l in template]
+    assert extract_cmap_baseline_peak(filled) == 9.3
+    # A lone CMAP of 1 mV is a real (small) value.
+    assert extract_cmap_baseline_peak(["T-SICIp-NArtMiss = 0", "CMAP(baseline/peak)(mV) = 1"]) == 1.0
+
+
+def test_parse_mem_file_carries_the_cmap(tmp_path):
+    from parser.mem_parser import CMAP_BP_COLUMN, parse_mem_file
+    lines = _mem()
+    lines.insert(9, " CMAP(baseline/peak)(mV) = 7.45")
+    path = tmp_path / f"SNBR-042-{TOKEN_A}.MEM"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    assert parse_mem_file(path)[CMAP_BP_COLUMN] == 7.45
+    path.write_text("\n".join(_mem()), encoding="utf-8")
+    assert parse_mem_file(path)[CMAP_BP_COLUMN] is None
+
+
+def test_each_recording_with_a_cmap_is_one_localized_site():
+    rows = pd.DataFrame([
+        _row("L", "FDI", "R", CMAP_baseline_peak_mV=8.24),
+        _row("R", "FDI", None, token=TOKEN_B, CMAP_baseline_peak_mV=7.0),
+    ])
+    out, unmapped = build_testing_fields(rows, [])
+    assert {k: v for k, v in out.items() if k in LOCALIZATION_FIELDS} == {
+        "tt_local_site1": "FDI", "tt_local_site_side1": 2, "tt_local_site_cmap1": "8.24",
+        "tt_local_site_add1": 1,
+        # no recorded side: contralateral to the stimulated cortex
+        "tt_local_site2": "FDI", "tt_local_site_side2": 1, "tt_local_site_cmap2": "7",
+        "tt_local_site_add2": 0,
+    }
+    assert unmapped == []
+    # A blank REDCap block takes the whole block.
+    changed, _ = _changes(out, {f: "" for f in LOCALIZATION_FIELDS})
+    assert {k for k in changed if k in LOCALIZATION_FIELDS} == {
+        k for k in out if k in LOCALIZATION_FIELDS
+    }
+
+
+def test_a_filled_block_only_gets_the_cmap_of_the_matching_site():
+    rows = pd.DataFrame([
+        _row("L", "FDI", "R", CMAP_baseline_peak_mV=8.2),
+        _row("R", "FDI", "L", token=TOKEN_B, CMAP_baseline_peak_mV=7.9),
+    ])
+    out, _ = build_testing_fields(rows, [])
+    rc = {f: "" for f in LOCALIZATION_FIELDS}
+    rc.update({"tt_local_site1": "L FDI", "tt_local_site_side1": "1", "tt_local_site_cmap1": "",
+               "tt_local_site_add1": "1",
+               "tt_local_site2": "Upper Limb : R FDI", "tt_local_site_side2": "2",
+               "tt_local_site_cmap2": "6.0", "tt_local_site_add2": "0"})
+    changed, old = _changes(out, rc)
+    loc = {k: v for k, v in changed.items() if k in LOCALIZATION_FIELDS}
+    assert loc == {"tt_local_site_cmap1": "7.9"} and old["tt_local_site_cmap1"] is None
+    changed, old = _changes(out, rc, overwrite=True)
+    loc = {k: v for k, v in changed.items() if k in LOCALIZATION_FIELDS}
+    assert loc == {"tt_local_site_cmap1": "7.9", "tt_local_site_cmap2": "8.2"}
+    assert old["tt_local_site_cmap2"] == "6.0"
+    # A site naming another muscle is not this recording's.
+    rc["tt_local_site2"] = "R APB"
+    changed, _ = _changes(out, rc, overwrite=True)
+    assert "tt_local_site_cmap2" not in changed
 
 
 def test_other_hand_muscles_and_the_leg_get_their_own_boxes():

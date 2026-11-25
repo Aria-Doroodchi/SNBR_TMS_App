@@ -36,6 +36,7 @@ import pandas as pd
 
 from parser.mem_parser import (
     A_SICI_ISIS,
+    CMAP_BP_COLUMN,
     ASICF_ISIS,
     CSP_RMT_LEVELS,
     TSICI_ISIS,
@@ -86,6 +87,7 @@ NUMERIC_OUTPUT_COLUMNS = (
     + [f"A_SICF_{isi}" for isi in ASICF_ISIS]
     + list(CSP_VALUE_COLUMNS)
     + ["T_SICI_avg", "T_SICF_avg", "A_SICI_avg", "A_SICF_avg"]
+    + [CMAP_BP_COLUMN]
     + [SR_MAX_COLUMN]
     + [SD_RHEOBASE_COLUMN, SD_TAU_COLUMN]
 )

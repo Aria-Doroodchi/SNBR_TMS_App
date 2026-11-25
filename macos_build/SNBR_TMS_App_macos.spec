@@ -34,6 +34,37 @@ _PROJECT_ROOT = Path(SPECPATH).resolve().parent  # SPECPATH = dir of this file
 
 ctk_path = os.path.dirname(customtkinter.__file__)
 
+
+def _build_icns() -> str:
+    """Assemble the app's coil mark (icons/logo/logo-<n>.png) into a .icns.
+
+    The mark is drawn per size by scripts/generate_logo.py (a simplified cut
+    at 16/32 px), so each iconset slot takes the PNG drawn for its pixel size
+    rather than a downscale. Written to build_macos/ (never into icons/,
+    which ships inside the bundle) with macOS's own ``iconutil``.
+    """
+    import shutil
+    import subprocess
+
+    logo_dir = _PROJECT_ROOT / 'icons' / 'logo'
+    out_dir = _PROJECT_ROOT / 'build_macos'
+    iconset = out_dir / 'SNBR_TMS_App.iconset'
+    icns = out_dir / 'SNBR_TMS_App.icns'
+    shutil.rmtree(iconset, ignore_errors=True)
+    iconset.mkdir(parents=True)
+    for points in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ''), (2, '@2x')):
+            src = logo_dir / f'logo-{points * scale}.png'
+            if not src.is_file():
+                raise FileNotFoundError(f'Missing icon frame: {src}')
+            shutil.copyfile(src, iconset / f'icon_{points}x{points}{suffix}.png')
+    subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', str(icns)], check=True)
+    shutil.rmtree(iconset, ignore_errors=True)
+    return str(icns)
+
+
+APP_ICON = _build_icns()
+
 a = Analysis(
     [str(_PROJECT_ROOT / 'main.py')],
     pathex=[str(_PROJECT_ROOT)],
@@ -97,13 +128,13 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='SNBR_TMS_App.app',
-    icon=None,  # drop a .icns into macos_build/ and set its path here to customise
+    icon=APP_ICON,  # the coil mark from icons/logo/, see _build_icns()
     bundle_identifier='ca.sunnybrook.snbr.tms',
     info_plist={
         'CFBundleName': 'SNBR TMS App',
         'CFBundleDisplayName': 'SNBR TMS App',
-        'CFBundleShortVersionString': '1.0.0',
-        'CFBundleVersion': '1.0.0',
+        'CFBundleShortVersionString': '1.1.0',
+        'CFBundleVersion': '1.1.0',
         'NSHighResolutionCapable': True,  # crisp matplotlib on Retina displays
         'LSMinimumSystemVersion': '11.0',
         'NSAppleEventsUsageDescription':
