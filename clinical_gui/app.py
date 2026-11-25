@@ -19,6 +19,12 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+from gui import macos_tk
+
+# Before any widget exists: each scrollable frame binds its wheel handlers in
+# its constructor. No-op except on macOS with Tk 9 (see gui/macos_tk.py).
+macos_tk.apply()
+
 from clinical_gui.controller import ClinicalController
 from clinical_gui.graphs_panel import ClinicalGraphsPanel
 from gui.page_shell import FOOTER_BORDER_COLOR, FOOTER_FG_COLOR

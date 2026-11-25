@@ -26,6 +26,12 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+from gui import macos_tk
+
+# Before any widget exists: each scrollable frame binds its wheel handlers in
+# its constructor. No-op except on macOS with Tk 9 (see gui/macos_tk.py).
+macos_tk.apply()
+
 from dispatch_gui.controller import DispatchController
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,

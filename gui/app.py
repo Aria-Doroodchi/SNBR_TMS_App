@@ -6,6 +6,12 @@ from pathlib import Path
 
 import customtkinter as ctk
 
+from gui import macos_tk
+
+# Before any widget exists: each scrollable frame binds its wheel handlers in
+# its constructor. No-op except on macOS with Tk 9 (see gui/macos_tk.py).
+macos_tk.apply()
+
 from gui.controller import AppController
 from gui.nav import next_visible_page, prev_visible_page
 from gui.data_mode_panel import DataModePanel
