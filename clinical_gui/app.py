@@ -87,6 +87,8 @@ class ClinicalApp(ctk.CTk):
 
         self._controller = controller or ClinicalController()
         self._busy = False
+        self._saving = False    # Settings > Save is checking the folders off the Tk thread
+        self._save_seq = 0
         self._results: list = []
         self._result_buttons: list[tuple[object, ctk.CTkButton]] = []
         self._visit_buttons: list[tuple[datetime, ctk.CTkButton]] = []
@@ -389,7 +391,29 @@ class ClinicalApp(ctk.CTk):
         return {key: var.get().strip() for key, var in self._setting_vars.items()}
 
     def _on_save_settings(self):
-        problems = self._controller.save_settings(self._settings_values())
+        """Validate (it writes probe files, so off the Tk thread) and save; Save is off meanwhile."""
+        if self._saving:
+            return
+        self._saving = True
+        self._save_seq += 1
+        seq = self._save_seq
+        values = self._settings_values()
+        self._save_btn.configure(state="disabled")
+        self._settings_msg.configure(text="Checking...", text_color=SUBTITLE_COLOR)
+
+        def work():
+            try:
+                return self._controller.save_settings(values)
+            except Exception as exc:  # e.g. the settings file cannot be written: say so, free the button
+                return [f"Could not save the settings: {exc}"]
+
+        self._run_in_thread(work, lambda problems: self._after_save_settings(seq, problems))
+
+    def _after_save_settings(self, seq: int, problems: list[str]):
+        if seq != self._save_seq:
+            return  # a newer save superseded this one
+        self._saving = False
+        self._save_btn.configure(state="disabled" if self._busy else "normal")
         if problems:
             self._settings_msg.configure(text="\n".join(problems), text_color=ERROR_COLOR)
             return

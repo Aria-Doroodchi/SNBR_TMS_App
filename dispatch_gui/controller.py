@@ -95,9 +95,13 @@ class DispatchController:
             folder = values.get(key, "")
             if folder and not Path(folder).is_dir():
                 problems.append(f"{label} not found: {folder}")
+        sri_list = values.get(ds.KEY_SRI_LIST_DIR, "")
         for problem in (
             ps.folder_write_problem(values.get(ds.KEY_IDENTIFIED_DIR, ""), "Identified reports folder"),
             ps.folder_write_problem(values.get(ds.KEY_LEDGER_PATH, ""), "Ledger file", is_file=True),
+            # The sent list is written to, and must already exist (checked above), so a folder that is there
+            # but read-only is refused here too, as the status line says "Can't write here".
+            ps.folder_write_problem(sri_list, "Sent list") if sri_list and Path(sri_list).is_dir() else None,
         ):
             if problem:
                 problems.append(problem)
