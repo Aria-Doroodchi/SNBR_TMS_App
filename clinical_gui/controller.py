@@ -22,6 +22,7 @@ from pathlib import Path
 from clinical import settings as cs
 from clinical.directory import Directory, Participant, build_directory
 from clinical.export import ExportedReport, export_identified_report
+from clinical_gui import path_status as ps
 from dispatch.roster import load_roster
 from gui.controller import AppController
 from gui.visualization_panel import GRAPH_REGISTRY
@@ -53,6 +54,10 @@ class ClinicalController(AppController):
         export_dir = values.get(cs.KEY_EXPORT_DIR, "")
         if export_dir and Path(export_dir).exists() and not Path(export_dir).is_dir():
             problems.append(f"Export folder is not a folder: {export_dir}")
+        else:
+            problem = ps.folder_write_problem(export_dir, "Export folder")
+            if problem:
+                problems.append(problem)
         return problems
 
     def save_settings(self, values: dict) -> list[str]:

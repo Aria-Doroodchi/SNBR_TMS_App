@@ -19,6 +19,7 @@ from dispatch.handoff_link import (
     HandoffRow, awaiting_keys, backfill_sent, handoff_rows, missing_reports, visit_key_of,
 )
 from dispatch.ledger import Ledger
+from dispatch_gui import path_status as ps
 from dispatch.report_index import ReportIndex, scan_reports
 from dispatch.roster import Roster, load_roster
 from dispatch.worklist import Worklist, WorklistItem, build_worklist, ensure_initialised
@@ -94,6 +95,12 @@ class DispatchController:
             folder = values.get(key, "")
             if folder and not Path(folder).is_dir():
                 problems.append(f"{label} not found: {folder}")
+        for problem in (
+            ps.folder_write_problem(values.get(ds.KEY_IDENTIFIED_DIR, ""), "Identified reports folder"),
+            ps.folder_write_problem(values.get(ds.KEY_LEDGER_PATH, ""), "Ledger file", is_file=True),
+        ):
+            if problem:
+                problems.append(problem)
         return problems
 
     def save_settings(self, values: dict) -> list[str]:
