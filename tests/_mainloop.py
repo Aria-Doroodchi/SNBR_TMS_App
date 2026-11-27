@@ -19,13 +19,21 @@ def run_mainloop_until(root, done, timeout: float = 20.0, poll_ms: int = 25) -> 
     ``False`` rather than as a hung test run.
     """
     deadline = time.monotonic() + timeout
+    over = [False]
 
     def check():
+        if over[0]:
+            return                      # a leftover poll from an earlier loop must not stop a later one
         if done() or time.monotonic() > deadline:
+            # Quit on every poll until the loop really returns: on Windows the very first mainloop of a
+            # customtkinter root runs the window's own start-up callbacks, and a ``quit`` that lands
+            # inside one of them is lost (the loop then spins until the test run is killed).
             root.quit()
-        else:
-            root.after(poll_ms, check)
+        root.after(poll_ms, check)
 
     root.after(poll_ms, check)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        over[0] = True
     return bool(done())
