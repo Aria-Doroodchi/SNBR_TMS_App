@@ -21,6 +21,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 
+from gui.ui_queue import UiQueue
 from gui.theme import ERROR_COLOR, FONT_SMALL, SUBTITLE_COLOR, SUCCESS_COLOR
 
 STATUS_FOUND = "Found"
@@ -149,6 +150,7 @@ class PathStatusLines:
 
     def __init__(self, owner, specs: dict[str, str], variables: dict):
         self._owner = owner          # any widget (needs ``after``)
+        self._ui = UiQueue(owner)    # the worker's answer comes back through this, never through after()
         self._specs = specs          # key -> KIND_*
         self._vars = variables       # key -> StringVar
         self._labels: dict[str, ctk.CTkLabel] = {}
@@ -189,16 +191,13 @@ class PathStatusLines:
                   lambda text: self._apply(key, seq, text))
 
     def _run(self, work, on_done):
-        """Run *work* off the Tk thread, hand the result back through ``after``."""
+        """Run *work* off the Tk thread, hand the result back through the UI queue."""
         def target():
             try:
                 result = work()
             except Exception:
                 result = STATUS_NOT_FOUND
-            try:
-                self._owner.after(0, on_done, result)
-            except Exception:   # window closed meanwhile
-                pass
+            self._ui.post(on_done, result)    # dropped quietly when the window closed meanwhile
         threading.Thread(target=target, daemon=True).start()
 
     def _apply(self, key: str, seq: int, text: str):

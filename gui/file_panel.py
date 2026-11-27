@@ -1,7 +1,6 @@
 """First page of the TMS App — lets the user set import paths."""
 
 import threading
-import tkinter
 
 import customtkinter as ctk
 from tkinter import filedialog
@@ -12,6 +11,7 @@ from core.user_settings import (
     KEY_MEM_RECURSIVE, KEY_CSP_RECURSIVE, KEY_CMAP_RECURSIVE,
     KEY_XLSX_DIR, KEY_XLSX_RECURSIVE,
 )
+from gui.ui_queue import UiQueue
 from gui.theme import (
     FONT_TITLE, FONT_HEADING, FONT_BODY, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, DISABLED_FG, SUBTITLE_COLOR,
@@ -25,6 +25,7 @@ class FilePanel(ctk.CTkFrame):
 
     def __init__(self, parent, controller, on_next, on_back=None, footer=None):
         super().__init__(parent, fg_color="transparent")
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
         # The pinned bar at the bottom of the window; see gui.page_shell.
         self._footer = resolve_footer(self, footer)
         self._controller = controller
@@ -116,10 +117,7 @@ class FilePanel(ctk.CTkFrame):
             newest = self._controller.tms_newest_archive(saved_csv)
         except Exception:
             newest = None
-        try:
-            self.after(0, self._apply_archive_prefill, generation, saved_csv, newest)
-        except (RuntimeError, tkinter.TclError):
-            pass
+        self._ui.post(self._apply_archive_prefill, generation, saved_csv, newest)
 
     def _apply_archive_prefill(self, generation: int, saved_csv: str, newest):
         """Fill the box unless the user (or a newer refresh) changed it while we looked."""

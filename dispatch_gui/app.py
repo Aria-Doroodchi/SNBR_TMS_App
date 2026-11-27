@@ -7,7 +7,7 @@ the operator emails the files by hand, and "Mark as sent" is their
 declaration, which is what the ledger records.
 
 All backend work goes through :class:`dispatch_gui.controller.DispatchController`
-on a background thread; results come back via ``after(0, ...)``.
+on a background thread; results come back through ``gui.ui_queue.UiQueue``.
 
 Hand-off list: the new-visit reports the lab's app exported, read from the
 lab's ``exported_by_lab.jsonl``, with what this app has marked sent. Every
@@ -34,6 +34,7 @@ macos_tk.apply()
 
 from dispatch_gui import path_status as ps
 from dispatch_gui.controller import DispatchController
+from gui.ui_queue import UiQueue
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,
     ERROR_COLOR, FONT_BODY, FONT_BUTTON, FONT_HEADING, FONT_SMALL, FONT_SUBTITLE,
@@ -114,6 +115,7 @@ class DispatchApp(ctk.CTk):
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         self.minsize(900, 600)
         self._apply_window_icon()
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
 
         self._controller = controller or DispatchController()
         self._busy = False
@@ -583,9 +585,9 @@ class DispatchApp(ctk.CTk):
                 # Passed as an argument, not read by a lambda later: Python
                 # unbinds ``exc`` when this block ends, so a lambda raised
                 # NameError inside Tk and the window stayed busy for good.
-                self.after(0, self._on_error, exc)
+                self._ui.post(self._on_error, exc)
                 return
-            self.after(0, self._deliver, on_done, result)
+            self._ui.post(self._deliver, on_done, result)
         threading.Thread(target=target, daemon=True).start()
 
     def _deliver(self, on_done, result):
