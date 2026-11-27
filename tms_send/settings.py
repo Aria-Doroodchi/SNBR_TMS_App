@@ -8,8 +8,11 @@ The start date
 --------------
 It stops the first send from bundling every old visit in the archive. ``save_folders`` sets it to the day
 of the FIRST successful save (visits on/after it are sent, so that day's visits are included). Later
-saves keep it unless a start date is passed explicitly. Nothing here ever clears it. Until it is set,
-``TmsSettings.configured`` is False and nothing is sent.
+saves keep it unless a start date is passed explicitly. Nothing here ever clears it (and
+``core.user_settings.clear_all_defaults`` keeps every ``tms_*`` key). Every send also records it in the
+sender's state.json, so when the settings file was lost or damaged, saving the folders again reuses the
+state's start date (or the day of the first bundle sent) instead of starting from today. Until it is
+set, ``TmsSettings.configured`` is False and nothing is sent.
 
 Read-only / never raising: ``defaults``, ``load``. Writing: ``save_enabled``, ``save_folders``.
 Python 3.10 compatible.
@@ -235,12 +238,23 @@ def _stored_start_date() -> Optional[dt.date]:
         return None
 
 
+def _state_start_date() -> Optional[dt.date]:
+    """The start date the sender's state.json remembers (or the day of its first bundle), else None."""
+    try:
+        from .sender import State
+
+        return State().known_start_date()
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def save_folders(archive_dir, outbox_dir, receipts_dir, start_date: Optional[dt.date] = None,
                  create_missing: bool = False, today: Optional[dt.date] = None) -> List[CheckItem]:
     """Save after validate_folders passes (returns its items; nothing saved if any fails). Creates
     missing folders only with create_missing=True (the user confirmed). The first save sets
     tms_start_date = *today* (visits on/after it are sent, so today's visits are included); later saves
-    keep the existing start date unless *start_date* is passed.
+    keep the existing start date unless *start_date* is passed. When the settings have no start date
+    but the sender's state.json has one (or has sent visits), that one is reused, not today.
 
     All keys are written in one atomic file write, so the folders and the start date appear together.
     """
@@ -262,7 +276,7 @@ def save_folders(archive_dir, outbox_dir, receipts_dir, start_date: Optional[dt.
     if _has_fail(items):
         return items
 
-    when = start_date or _stored_start_date() or (today or dt.date.today())
+    when = start_date or _stored_start_date() or _state_start_date() or (today or dt.date.today())
     _us.save_defaults(**{
         _us.KEY_TMS_ARCHIVE_DIR: str(archive),
         _us.KEY_TMS_OUTBOX_DIR: str(outbox),

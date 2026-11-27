@@ -169,14 +169,42 @@ KEY_TMS_FOLDERS_SAVED = "tms_folders_saved"
 def _read() -> dict:
     if _SETTINGS_FILE.exists():
         try:
-            return json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
+            data = json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+        except (ValueError, OSError):       # JSONDecodeError / UnicodeDecodeError are ValueErrors
+            return {}                       # (_write keeps a copy of an unparseable file first)
+        return data if isinstance(data, dict) else {}
     return {}
+
+
+def _keep_unreadable_copy() -> None:
+    """Before a write replaces a settings file that cannot be parsed, copy it to
+    ``saved_defaults.json.corrupt-<YYYYMMDD-HHMMSS>`` so its contents (folders, the TMS start date) can
+    still be recovered by hand. A file that parses, or is missing, is left alone."""
+    try:
+        if not _SETTINGS_FILE.exists():
+            return
+        json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+        return
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        pass
+    except OSError:
+        return
+    from datetime import datetime
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = _SETTINGS_FILE.with_name(f"{_SETTINGS_FILE.name}.corrupt-{stamp}")
+    try:
+        if not target.exists():
+            import shutil
+
+            shutil.copyfile(_SETTINGS_FILE, target)
+    except OSError:
+        pass
 
 
 def _write(data: dict) -> None:
     _SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _keep_unreadable_copy()
     # Atomic write: write to temp file, then rename.
     fd, tmp = tempfile.mkstemp(
         dir=str(_SETTINGS_FILE.parent), suffix=".tmp",
@@ -271,6 +299,12 @@ def save_flag(key: str, value: bool) -> None:
     _write(data)
 
 
+#: Keys ``clear_all_defaults`` keeps: the TMS Results settings (folders, start date) are set up once by
+#: an administrator, and losing the start date would make the next send bundle every old visit.
+KEEP_ON_CLEAR_PREFIX = "tms_"
+
+
 def clear_all_defaults() -> None:
-    """Remove all saved defaults by writing an empty JSON object."""
-    _write({})
+    """Remove all saved defaults, except the TMS Results ones (keys starting with ``tms_``)."""
+    kept = {k: v for k, v in _read().items() if str(k).startswith(KEEP_ON_CLEAR_PREFIX)}
+    _write(kept)

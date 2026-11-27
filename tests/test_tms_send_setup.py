@@ -695,3 +695,83 @@ def test_status_uses_real_clock_by_default(od):
     (d / "manifest.json").write_text("{}")
     st = status.delivery_status(_configured(archive, outbox, receipts))
     assert len(st.waiting) == 1 and st.waiting[0].age_days < 0.01
+
+
+# ============================================================================= review fixes (S4, S5, S9)
+
+
+def test_clear_all_defaults_keeps_the_tms_results_settings(od):
+    """S5/V5: Settings -> Clear All must not lose the TMS folders or the start date."""
+    root, archive, outbox, receipts = od
+    settings.save_folders(archive, outbox, receipts, today=dt.date(2026, 11, 1))
+    settings.save_enabled(False)
+    us.save_defaults(**{us.KEY_MEM_DIR: "/data/mem", us.KEY_EXPORT_CSV: "/x.csv"})
+    us.clear_all_defaults()
+    raw = us.load_defaults()
+    assert (raw[us.KEY_MEM_DIR], raw[us.KEY_EXPORT_CSV]) == ("", "")
+    s = settings.load()
+    assert s.configured and s.start_date == dt.date(2026, 11, 1) and s.enabled is False
+
+
+def test_an_unparseable_settings_file_is_kept_before_a_write_replaces_it():
+    """S5: a damaged saved_defaults.json reads as empty, and the next write first copies it aside."""
+    path = us._SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    damaged = '{"tms_start_date": "2026-11-01", "tms_archive_dir": "C:/arch'
+    path.write_text(damaged, encoding="utf-8")
+    assert us.load_defaults()[us.KEY_TMS_START_DATE] == ""
+    us.save_defaults(**{us.KEY_MEM_DIR: "/data/mem"})
+    copies = list(path.parent.glob(path.name + ".corrupt-*"))
+    assert len(copies) == 1 and copies[0].read_text(encoding="utf-8") == damaged
+    assert us.load_defaults()[us.KEY_MEM_DIR] == "/data/mem"
+    us.save_defaults(**{us.KEY_MEM_DIR: "/data/mem2"})              # a good file is not copied again
+    assert len(list(path.parent.glob(path.name + ".corrupt-*"))) == 1
+
+
+def test_save_folders_reuses_the_start_date_the_sender_remembers(od, _env):
+    """S5: the settings lost their start date but state.json has one: it is reused, not today."""
+    root, archive, outbox, receipts = od
+    (_env / "state.json").write_text(json.dumps({"schema": 1, "visits": {}, "start_date": "2026-11-03"}))
+    settings.save_folders(archive, outbox, receipts, today=TODAY)
+    assert settings.load().start_date == dt.date(2026, 11, 3)
+
+
+def test_save_folders_falls_back_to_the_first_bundle_sent(od, _env):
+    root, archive, outbox, receipts = od
+    (_env / "state.json").write_text(json.dumps({"schema": 1, "visits": {
+        "SNBR-195_20261120": {"hash": "h", "version": 1, "exported_at": "2026-11-21T09:00:00"},
+        "SNBR-196_20261121": {"hash": "h", "version": 2, "exported_at": "2026-11-25T09:00:00"},
+        "SNBR-197_20261122": {"hash": "", "version": 0, "fail_count": 1}}}))
+    settings.save_folders(archive, outbox, receipts, today=TODAY)
+    assert settings.load().start_date == dt.date(2026, 11, 21)
+    settings.save_folders(archive, outbox, receipts, start_date=dt.date(2026, 10, 1))
+    assert settings.load().start_date == dt.date(2026, 10, 1), "an explicit date still wins"
+
+
+def test_attention_names_failed_expired_and_waiting_visits(od, _env):
+    """S4 / S9: visits that gave up and visits never delivered reach the Welcome page."""
+    root, archive, outbox, receipts = od
+    s = _configured(archive, outbox, receipts)
+    (_env / "state.json").write_text(json.dumps({"schema": 1, "visits": {
+        "SNBR-195_20261120": {"hash": "h", "fail_count": MAX_ATTEMPTS},
+        "SNBR-196_20261121": {"hash": "h", "version": 1, "bundle": "SNBR-196_20261121",
+                              "expired_undelivered": "2026-12-22"},
+        "SNBR-197_20261122": {"hash": "h", "version": 1, "bundle": "SNBR-197_20261122",
+                              "expired_undelivered": "2026-12-23"}}}))
+    st = status.delivery_status(s, NOW)
+    assert st.failed == ["SNBR-195 (20 Nov 2026)"]
+    assert st.expired == ["SNBR-196 (21 Nov 2026)", "SNBR-197 (22 Nov 2026)"]
+    _bundle(outbox, "SNBR-001_20261120", WAITING_WARN_DAYS + 1)
+    assert status.attention_line(s, NOW).split("\n") == [
+        "TMS results: 1 visit could not be sent, see Settings → TMS Results",
+        "TMS results: 2 visits were never delivered, see Settings → TMS Results",
+        "TMS results: 1 visit waiting for delivery since 24 Nov, see Settings → TMS Results",
+    ]
+
+
+def test_status_reads_the_previous_state_copy_when_the_state_is_damaged(od, _env):
+    root, archive, outbox, receipts = od
+    (_env / "state.json.bak").write_text(json.dumps({"last_send": {"at": "2026-11-27T09:30:15", "visits": []}}))
+    (_env / "state.json").write_text("{ damaged")
+    assert status.delivery_status(_configured(archive, outbox, receipts), NOW).last_send_at == \
+        dt.datetime(2026, 11, 27, 9, 30, 15)
