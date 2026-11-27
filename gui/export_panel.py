@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import tkinter
 import traceback
 from pathlib import Path
 from tkinter import filedialog
@@ -19,6 +20,29 @@ from gui.theme import (
     PAD_X, PAD_Y, SECTION_PAD_Y, ENTRY_HEIGHT, BUTTON_HEIGHT, CORNER_RADIUS,
 )
 from gui.page_shell import resolve_footer
+from gui.send_result_box import SendResultBox
+from gui import tms_support
+from tms_send import sender as tms_sender
+from tms_send.model import LEVEL_ERROR, SendResult
+
+# ── Strings of the "Send TMS results to the clinic" row (kept here for the troubleshooting guide) ──
+TMS_ROW_LABEL = "Send TMS results to the clinic"
+TMS_ROW_HELPER = (
+    "Saves the data to the TMS archive folder and puts one bundle per new visit in the OneDrive "
+    "outbox. The bridge computer takes it from there."
+)
+TMS_SAVE_DEFAULT_LABEL = "Remember this choice"
+TMS_ARCHIVE_LINE = "Archive folder: {path}"
+TMS_OUTBOX_LINE = "OneDrive outbox: {path}"
+TMS_FOLDER_NOT_SET = "(not set)"
+TMS_CHANGE_HINT = "Change in Settings → TMS Results"
+TMS_NOT_SET_UP_NOTE = f"{tms_sender.MSG_NOT_SET_UP} {tms_sender.TODO_NOT_SET_UP}"
+TMS_PLAN_CHECKING = "Checking what will be sent…"
+TMS_PLAN_PROBLEM = "{problem} {what_to_do}"
+TMS_PLAN_FAILED = "Could not work out what will be sent."
+TMS_NO_DATA = tms_support.MSG_NO_DATA
+TMS_NO_DATA_TODO = tms_support.TODO_NO_DATA
+TMS_PROGRESS_STARTING = tms_support.PROGRESS_SENDING
 
 
 class ExportPanel(ctk.CTkFrame):
@@ -45,6 +69,14 @@ class ExportPanel(ctk.CTkFrame):
         self._save_csv_default = ctk.BooleanVar(value=False)
         self._save_pdf_default = ctk.BooleanVar(value=False)
 
+        # "Send TMS results to the clinic": ticked from the saved setting (see refresh()).
+        self._tms_check = ctk.BooleanVar(value=False)
+        self._save_tms_default = ctk.BooleanVar(value=False)
+        self._tms_settings = None
+        self._tms_plan_var = ctk.StringVar()
+        self._plan_generation = 0
+        self._loading_tms = False
+
         self._status_var = ctk.StringVar()
         self._exporting = False
 
@@ -60,6 +92,9 @@ class ExportPanel(ctk.CTkFrame):
         # off for Quick Start, which is worth saying before Next records it.
         self._save_csv_default.trace_add("write", self._skip_hint)
         self._save_pdf_default.trace_add("write", self._skip_hint)
+
+        # Ticking or unticking the send row re-works the "Will send" line.
+        self._tms_check.trace_add("write", self._on_tms_toggle)
 
     # ── UI ─────────────────────────────────────────────────
 
@@ -115,6 +150,17 @@ class ExportPanel(ctk.CTkFrame):
             save_var=self._save_pdf_default,
         )
 
+        self._build_tms_row(rows_frame, row=2)
+
+        # ── Result of the TMS send (hidden until an export has run) ──
+        self._send_box = SendResultBox(
+            self, open_log=self._open_log_folder, wraplength=620,
+            on_visible=lambda visible: (
+                self._send_box.grid(row=3, column=0, sticky="ew", padx=PAD_X, pady=(0, PAD_Y))
+                if visible else self._send_box.grid_remove()
+            ),
+        )
+
         # ── Progress bar (hidden) ──────────────────────────
         self._progress = ctk.CTkProgressBar(
             self._footer, mode="indeterminate", width=400,
@@ -161,6 +207,39 @@ class ExportPanel(ctk.CTkFrame):
             command=self._handle_next,
         )
         self._next_btn.grid(row=0, column=2, sticky="e")
+
+    def _build_tms_row(self, parent, row: int):
+        """Third row: send the visit bundles to the clinic (the folders are read-only here)."""
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, SECTION_PAD_Y))
+        frame.grid_columnconfigure(0, weight=1)
+        self._tms_frame = frame
+
+        self._tms_cb = ctk.CTkCheckBox(
+            frame, text=TMS_ROW_LABEL, variable=self._tms_check, font=FONT_HEADING,
+        )
+        self._tms_cb.grid(row=0, column=0, sticky="w", pady=(0, 4))
+
+        ctk.CTkLabel(
+            frame, text=TMS_ROW_HELPER, font=FONT_SUBTITLE, text_color=SUBTITLE_COLOR,
+            anchor="w", justify="left", wraplength=620,
+        ).grid(row=1, column=0, sticky="w", padx=(26, 0))
+
+        self._tms_folders_label = ctk.CTkLabel(
+            frame, text="", font=FONT_SMALL, text_color=SUBTITLE_COLOR,
+            anchor="w", justify="left", wraplength=620,
+        )
+        self._tms_folders_label.grid(row=2, column=0, sticky="w", padx=(26, 0), pady=(4, 0))
+
+        self._tms_plan_label = ctk.CTkLabel(
+            frame, textvariable=self._tms_plan_var, font=FONT_BODY,
+            anchor="w", justify="left", wraplength=620,
+        )
+        self._tms_plan_label.grid(row=3, column=0, sticky="w", padx=(26, 0), pady=(4, 0))
+
+        ctk.CTkCheckBox(
+            frame, text=TMS_SAVE_DEFAULT_LABEL, variable=self._save_tms_default, font=FONT_SMALL,
+        ).grid(row=4, column=0, sticky="w", padx=(26, 0), pady=(4, 0))
 
     def _build_export_row(
         self, parent, row: int, label: str, helper: str,
@@ -265,6 +344,8 @@ class ExportPanel(ctk.CTkFrame):
             self._controller.set_step_skipped(
                 step, not self._wants_export(requested, folder),
             )
+        if self._save_tms_default.get():
+            self._save_tms_choice()
         self._on_next()
 
     def _skip_hint(self, *_args):
@@ -359,6 +440,88 @@ class ExportPanel(ctk.CTkFrame):
             self._status_var.set(msg)
             self._status_label.configure(text_color="#F39C12")
 
+        self._refresh_tms_row()
+
+    # ── The TMS results row ────────────────────────────────
+
+    def _refresh_tms_row(self):
+        """Tick from the saved setting, show the folders, and work out what would be sent."""
+        self._send_box.clear()
+        self._tms_settings = self._controller.tms_settings()
+        self._loading_tms = True
+        try:
+            self._tms_check.set(bool(self._tms_settings.enabled))
+        finally:
+            self._loading_tms = False
+        self._save_tms_default.set(False)
+        self._update_tms_folders()
+        self._start_plan_check()
+
+    def _update_tms_folders(self):
+        settings = self._tms_settings
+        lines = [
+            TMS_ARCHIVE_LINE.format(path=settings.archive_dir or TMS_FOLDER_NOT_SET),
+            TMS_OUTBOX_LINE.format(path=settings.outbox_dir or TMS_FOLDER_NOT_SET),
+            TMS_NOT_SET_UP_NOTE if not settings.configured else "",
+            TMS_CHANGE_HINT,
+        ]
+        self._tms_folders_label.configure(text="\n".join(line for line in lines if line))
+
+    def _on_tms_toggle(self, *_args):
+        if self._loading_tms:
+            return
+        self._start_plan_check()
+
+    def _start_plan_check(self):
+        """Work out the "Will send: ..." line off the Tk thread (it reloads a CSV)."""
+        self._plan_generation += 1
+        generation = self._plan_generation
+        settings = self._tms_settings
+        if settings is None or not self._tms_check.get():
+            self._tms_plan_var.set("")
+            return
+        if not settings.configured:
+            self._tms_plan_var.set("")
+            return
+        self._tms_plan_var.set(TMS_PLAN_CHECKING)
+        threading.Thread(
+            target=self._plan_worker, args=(generation, settings), daemon=True,
+        ).start()
+
+    def _plan_worker(self, generation: int, settings):
+        try:
+            plan = self._controller.tms_plan_for_export(settings)
+            if plan.problem:
+                text = TMS_PLAN_PROBLEM.format(
+                    problem=plan.problem, what_to_do=plan.what_to_do,
+                ).strip()
+            else:
+                text = plan.summary
+        except Exception:
+            text = TMS_PLAN_FAILED
+        self._post(self._show_plan, generation, text)
+
+    def _show_plan(self, generation: int, text: str):
+        if generation == self._plan_generation:  # an older answer must not overwrite a newer one
+            self._tms_plan_var.set(text)
+
+    def _save_tms_choice(self):
+        """"Remember this choice": the tick becomes the default for next time."""
+        try:
+            self._controller.tms_set_send_enabled(self._tms_check.get())
+        except Exception:
+            pass  # a settings file that cannot be written must not stop an export
+
+    def _open_log_folder(self):
+        tms_support.open_folder(self._controller.tms_log_folder())
+
+    def _post(self, callback, *args):
+        """``after(0, ...)`` from a worker thread; quiet when the window is already gone."""
+        try:
+            self.after(0, callback, *args)
+        except (RuntimeError, tkinter.TclError):
+            pass
+
     # ── Export logic ───────────────────────────────────────
 
     def _handle_export(self):
@@ -367,8 +530,9 @@ class ExportPanel(ctk.CTkFrame):
 
         csv_checked = self._csv_check.get()
         pdf_checked = self._pdf_check.get()
+        tms_checked = bool(self._tms_check.get())
 
-        if not csv_checked and not pdf_checked:
+        if not csv_checked and not pdf_checked and not tms_checked:
             self._status_var.set("Nothing selected for export.")
             self._status_label.configure(text_color=ERROR_COLOR)
             return
@@ -392,24 +556,34 @@ class ExportPanel(ctk.CTkFrame):
         self._set_busy(True)
         self._status_var.set("Exporting...")
         self._status_label.configure(text_color=DISABLED_FG)
+        # A new export: the Finish page must not repeat an older send.
+        self._controller.set_last_send_result(None)
+        self._send_box.clear()
+        tms_settings = self._controller.tms_settings() if tms_checked else None
 
         thread = threading.Thread(
             target=self._export_worker,
-            args=(csv_dir, csv_name, pdf_dir, pdf_name, csv_checked, pdf_checked),
+            args=(csv_dir, csv_name, pdf_dir, pdf_name, csv_checked, pdf_checked, tms_settings),
             daemon=True,
         )
         thread.start()
 
     def _export_worker(
         self, csv_dir: str, csv_name: str, pdf_dir: str, pdf_name: str,
-        csv_wanted: bool = True, pdf_wanted: bool = True,
+        csv_wanted: bool = True, pdf_wanted: bool = True, tms_settings=None,
     ):
-        """Write the checked exports.
+        """Write the checked exports, then send the TMS results when asked.
 
         The *wanted* flags carry the checkbox state, because empty boxes no
         longer mean "not requested" — they mean "default folder, name it for me".
+        *tms_settings* is None when the send row is unticked.
+
+        The send is independent of the CSV and PDF: it never runs inside their
+        ``try`` and cannot raise out of ``_run_tms_send``, so a failed send is
+        never reported as a failed CSV/PDF export (and the other way round).
         """
         results: list[str] = []
+        export_error = None
         try:
             if csv_wanted:
                 df = self._controller.get_export_dataframe()
@@ -433,14 +607,55 @@ class ExportPanel(ctk.CTkFrame):
                 render_figures_to_pdf(figures, pdf_path)
                 self._controller.set_last_exported_pdf(pdf_path)
                 results.append(f"PDF: {pdf_path}")
-
-            self.after(0, self._on_export_success, "\n".join(results))
         except Exception:
-            self.after(0, self._on_export_error, traceback.format_exc())
+            export_error = traceback.format_exc()
+
+        send_result = None
+        if tms_settings is not None:
+            send_result = self._run_tms_send(tms_settings)
+
+        self._post(self._on_export_done, "\n".join(results), export_error, send_result)
+
+    def _run_tms_send(self, settings) -> SendResult:
+        """Run the send on the worker thread; always returns a result, never raises."""
+        self._post(self._set_status_text, TMS_PROGRESS_STARTING)
+
+        def progress(text, _done=0, _total=0):
+            self._post(self._set_status_text, text)
+
+        try:
+            result = self._controller.tms_export_all_send(settings, progress)
+            if result is None:
+                result = SendResult(
+                    level=LEVEL_ERROR, headline=TMS_NO_DATA, what_to_do=TMS_NO_DATA_TODO,
+                )
+            return result
+        except Exception:
+            tms_sender.log.exception("Export page send failed")
+            return SendResult(
+                level=LEVEL_ERROR, headline=tms_sender.MSG_UNEXPECTED,
+                what_to_do=tms_sender.TODO_SUPPORT,
+            )
+
+    def _set_status_text(self, text: str):
+        self._status_var.set(text)
+        self._status_label.configure(text_color=DISABLED_FG)
+
+    def _on_export_done(self, msg: str, export_error, send_result):
+        """Both halves are finished: show the send box, then the CSV/PDF outcome as before."""
+        if send_result is not None:
+            self._controller.set_last_send_result(send_result)
+            self._send_box.show(send_result)
+        if export_error is None:
+            self._on_export_success(msg)
+        else:
+            self._on_export_error(export_error)
+        if send_result is not None:
+            self._start_plan_check()  # the "Will send" line now describes what is left
 
     def _on_export_success(self, msg: str):
         self._set_busy(False)
-        self._status_var.set(f"Export complete:\n{msg}")
+        self._status_var.set(f"Export complete:\n{msg}" if msg else "Export complete.")
         self._status_label.configure(text_color=SUCCESS_COLOR)
 
         # Persist the FOLDER only, never the file name: the name is a per-export
@@ -459,6 +674,8 @@ class ExportPanel(ctk.CTkFrame):
                 to_save[KEY_EXPORT_PDF] = folder
         if to_save:
             save_defaults(**to_save)
+        if self._save_tms_default.get():
+            self._save_tms_choice()
 
     def _on_export_error(self, msg: str):
         self._set_busy(False)

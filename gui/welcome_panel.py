@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import threading
+import tkinter
 import traceback
 from pathlib import Path
 
 import customtkinter as ctk
 from gui.theme import (
-    FONT_TITLE, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
+    FONT_TITLE, FONT_HEADING, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, SUCCESS_COLOR, DISABLED_FG, SUBTITLE_COLOR,
     PAD_X, PAD_Y, BUTTON_HEIGHT, CORNER_RADIUS,
 )
 from gui.page_shell import resolve_footer
 from gui.widgets import add_summary_section
+from gui import tms_support
+
+# Shown on the Welcome page only when ``tms_send.status.attention_line`` has something to say (the text
+# itself comes from tms_send: "TMS results: not set up, ..." / "TMS results: 2 visits waiting ...").
+TMS_ATTENTION_AMBER = "#F39C12"
 
 
 def graph_summary_lines(s: dict) -> list[str]:
@@ -121,7 +127,7 @@ class WelcomePanel(ctk.CTkFrame):
     """Welcome page — choose Quick Start (fully automatic) or Custom Workflow."""
 
     def __init__(self, parent, controller, on_done, on_custom, on_redirect,
-                 footer=None, on_new_visit_settings=None):
+                 footer=None, on_new_visit_settings=None, on_tms_results=None):
         super().__init__(parent, fg_color="transparent")
         # The pinned bar at the bottom of the window; see gui.page_shell.
         self._footer = resolve_footer(self, footer)
@@ -131,9 +137,12 @@ class WelcomePanel(ctk.CTkFrame):
         self._on_redirect = on_redirect
         # Opens Settings on the new-visit reports tab, with a message.
         self._on_new_visit_settings = on_new_visit_settings
+        # Opens Settings on the TMS Results tab (click on the status line).
+        self._on_tms_results = on_tms_results
 
         self._status_var = ctk.StringVar()
         self._running = False
+        self._attention_generation = 0
 
         self._build_ui()
 
@@ -235,6 +244,15 @@ class WelcomePanel(ctk.CTkFrame):
             text_color=SUBTITLE_COLOR,
             justify="center",
         ).pack(pady=(0, 36))
+
+        # TMS results status line: packed only when something needs attention.
+        self._tms_label = ctk.CTkLabel(
+            inner, text="", font=FONT_SMALL, text_color=TMS_ATTENTION_AMBER,
+            wraplength=500, justify="center",
+        )
+        if self._on_tms_results is not None:
+            self._tms_label.configure(cursor="hand2")
+            self._tms_label.bind("<Button-1>", self._open_tms_results)
 
         # Progress bar (hidden)
         self._progress = ctk.CTkProgressBar(
@@ -475,6 +493,9 @@ class WelcomePanel(ctk.CTkFrame):
             sync_lines.append("No sync pairs configured.")
         row = add_summary_section(scroll, row, "Backup & Sync", sync_lines)
 
+        # TMS results: what the send after the exports did (green / amber / red).
+        row = self._add_tms_summary(scroll, row, s)
+
         # Steps the user turned off. Listed so a missing output reads as a
         # setting rather than as a failure.
         if s.get("skipped_steps"):
@@ -494,6 +515,26 @@ class WelcomePanel(ctk.CTkFrame):
             hover_color=ACCENT_HOVER,
             command=lambda: self._close_summary(popup),
         ).grid(row=2, column=0, pady=(0, PAD_Y))
+
+    @staticmethod
+    def _add_tms_summary(scroll, row: int, s: dict) -> int:
+        """One coloured section for the TMS results send; nothing when there was no send step."""
+        shown = tms_support.summary_lines(s.get("tms_send"), s.get("tms_send_note", ""))
+        if shown is None:
+            return row
+        level, lines = shown
+        color = {"ok": SUCCESS_COLOR, "error": ERROR_COLOR}.get(level, TMS_ATTENTION_AMBER)
+        ctk.CTkLabel(
+            scroll, text=tms_support.SUMMARY_SECTION, font=FONT_HEADING, anchor="w",
+        ).grid(row=row, column=0, sticky="w", pady=(PAD_Y, 2))
+        row += 1
+        for index, line in enumerate(lines):
+            ctk.CTkLabel(
+                scroll, text=line, font=FONT_SMALL, anchor="w", wraplength=480, justify="left",
+                text_color=color if index == 0 else None,
+            ).grid(row=row, column=0, sticky="w", padx=(12, 0), pady=1)
+            row += 1
+        return row
 
     def _close_summary(self, popup):
         popup.destroy()
@@ -524,3 +565,41 @@ class WelcomePanel(ctk.CTkFrame):
     def refresh(self):
         self._status_var.set("")
         self._status_label.configure(text_color=DISABLED_FG)
+        self._start_attention_check()
+
+    # ── TMS results status line ────────────────────────────
+
+    def _open_tms_results(self, _event=None):
+        if self._on_tms_results is not None:
+            self._on_tms_results()
+
+    def _start_attention_check(self):
+        """Look for a TMS results problem off the Tk thread (it lists the OneDrive folders)."""
+        self._attention_generation += 1
+        generation = self._attention_generation
+        self._show_attention(generation, None)  # never leave an old line up while we look
+        threading.Thread(
+            target=self._attention_worker, args=(generation,), daemon=True,
+        ).start()
+
+    def _attention_worker(self, generation: int):
+        try:
+            settings = self._controller.tms_settings()
+            line = self._controller.tms_attention_line(settings)
+        except Exception:
+            line = None  # a status line must never get in the way of starting the app
+        try:
+            self.after(0, self._show_attention, generation, line)
+        except (RuntimeError, tkinter.TclError):
+            pass
+
+    def _show_attention(self, generation: int, line):
+        if generation != self._attention_generation:
+            return
+        if line:
+            self._tms_label.configure(text=line)
+            if not self._tms_label.winfo_manager():
+                self._tms_label.pack(pady=(0, 8), before=self._status_label)
+        else:
+            self._tms_label.pack_forget()
+            self._tms_label.configure(text="")

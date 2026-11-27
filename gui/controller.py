@@ -167,6 +167,8 @@ class AppController:
         self._dataframe: pd.DataFrame | None = None
         self._quick_start_message: str = ""
         self._last_exported_pdf: str = ""
+        # The newest TMS results send (tms_send.model.SendResult) for the Finish page; None = none yet.
+        self._last_send_result = None
         # Per-participant tests excluded from cohort averages and CSV export:
         # {participant_id: {test_key, ...}}. Loaded from saved defaults at
         # startup; mutated in-session by the exclusion panel and only
@@ -3565,6 +3567,148 @@ class AppController:
     def get_last_exported_pdf(self) -> str:
         return self._last_exported_pdf
 
+    # ── TMS results (tms_send) ────────────────────────────
+    # Thin wrappers so the panels reach the backend only through this class. ``tms_send`` is imported
+    # lazily (its exporter pulls in the analysis modules) and every call is made from a worker thread by
+    # the panels except the cheap ``tms_settings`` / last-result accessors.
+
+    def tms_settings(self):
+        """The saved TMS Results settings with defaults applied (``tms_send.model.TmsSettings``)."""
+        from tms_send import settings as tms_settings
+        return tms_settings.load()
+
+    def tms_set_send_enabled(self, enabled: bool) -> None:
+        """Remember the Export page tick as the default."""
+        from tms_send import settings as tms_settings
+        tms_settings.save_enabled(bool(enabled))
+
+    def tms_plan_for_export(self, settings):
+        """The "Will send: ..." plan for the Export page (reloads a CSV: call off the Tk thread)."""
+        from tms_send import sender
+        return sender.plan_for_export_page(settings, self.get_export_dataframe())
+
+    def tms_export_all_send(self, settings, progress=None):
+        """Export All's send step, from the in-memory export frame. Returns a ``SendResult`` (refusals
+        come back as a red one, never an exception), or None when there is no data frame to send."""
+        from tms_send import sender
+        df = self.get_export_dataframe()
+        if df is None and settings.configured:
+            return None
+        return sender.export_all_send(df, settings, progress)
+
+    def tms_send_now(self, settings, progress=None):
+        from tms_send import sender
+        return sender.send_now(settings, progress)
+
+    def tms_resend_visit(self, settings, participant_id: str, day, progress=None):
+        from tms_send import sender
+        return sender.resend_visit(settings, participant_id, day, progress)
+
+    def tms_delivery_status(self, settings):
+        from tms_send import status
+        return status.delivery_status(settings)
+
+    def tms_attention_line(self, settings):
+        """The Welcome page's one status line, or None when nothing needs attention."""
+        from tms_send import status
+        return status.attention_line(settings)
+
+    def tms_run_checks(self, settings):
+        """"Check setup" items (can be slow: call off the Tk thread)."""
+        from tms_send import checks
+        return checks.run_checks(settings)
+
+    def tms_validate_folders(self, archive_dir, outbox_dir, receipts_dir):
+        from tms_send import settings as tms_settings
+        return tms_settings.validate_folders(archive_dir, outbox_dir, receipts_dir)
+
+    def tms_save_folders(self, archive_dir, outbox_dir, receipts_dir, start_date=None,
+                         create_missing: bool = False):
+        """Validate, then save (nothing is saved when any item fails); returns the check items."""
+        from tms_send import settings as tms_settings
+        return tms_settings.save_folders(archive_dir, outbox_dir, receipts_dir, start_date=start_date,
+                                         create_missing=create_missing)
+
+    def tms_log_folder(self) -> Path:
+        from tms_send import sender
+        return sender.log_path().parent
+
+    def tms_support_report(self, settings, check_items=None) -> str:
+        """The text of "Copy support report" (see gui.tms_support)."""
+        import tms_send
+        from tms_send import sender, status
+        from tms_send._v2 import app_commit
+        from gui import tms_support
+
+        try:
+            status_text = tms_support.status_lines(status.delivery_status(settings))
+        except Exception:                                   # noqa: BLE001
+            status_text = []
+        log_file = sender.log_path()
+        return tms_support.build_support_report(
+            app_build=app_commit(), tms_send_version=tms_send.__version__, settings=settings,
+            status_text=status_text, checks=check_items, log_file=log_file,
+            log_lines=tms_support.tail_lines(log_file, 20),
+        )
+
+    def tms_newest_archive(self, csv_path: str) -> str | None:
+        """The File page's prefill. When *csv_path* is a file inside the TMS archive folder, the newest
+        full CSV of that folder (``sender.pick_archive``); None to leave the entry alone (a CSV from
+        elsewhere, an empty path, no full CSV, or any error). Loads CSVs: call off the Tk thread."""
+        try:
+            if not (csv_path or "").strip():
+                return None
+            from tms_send import sender
+            settings = self.tms_settings()
+            folder = settings.archive_dir
+            if folder is None:
+                return None
+            chosen = Path(csv_path).resolve()
+            if Path(folder).resolve() not in chosen.parents:
+                return None
+            picked = sender.pick_archive(Path(folder)).path
+            return str(picked) if picked is not None else None
+        except Exception:                                   # noqa: BLE001 (keep the saved name)
+            return None
+
+    def _quick_start_send(self, summary: dict, status=None) -> None:
+        """Quick Start's send step: the Export row's send, honouring the remembered tick.
+
+        Fills ``summary["tms_send"]`` (a ``SendResult``, or None) and ``summary["tms_send_note"]`` (a
+        short text when nothing was attempted), and stores the result for the Finish page. Never raises:
+        a crash becomes a red result and cannot touch the CSV/PDF outcome.
+        """
+        from gui import tms_support
+
+        summary["tms_send"] = None
+        summary["tms_send_note"] = ""
+        self.set_last_send_result(None)
+        try:
+            settings = self.tms_settings()
+            if not settings.enabled:
+                summary["tms_send_note"] = tms_support.NOTE_SEND_OFF
+                return
+            if status:
+                status(tms_support.PROGRESS_SENDING)
+
+            def progress(text, _done=0, _total=0):
+                if status:
+                    status(text)
+
+            result = self.tms_export_all_send(settings, progress)
+            if result is None:
+                result = tms_support.no_data_result()
+        except Exception:
+            result = tms_support.crash_result()
+        summary["tms_send"] = result
+        self.set_last_send_result(result)
+
+    def set_last_send_result(self, result) -> None:
+        self._last_send_result = result
+
+    def get_last_send_result(self):
+        return self._last_send_result
+
     def get_email_defaults(self) -> dict[str, str]:
         """Return all saved email defaults plus the password (from keyring).
 
@@ -3895,12 +4039,16 @@ class AppController:
         # Phase 1 — file_panel: set paths
         if from_index <= 1 < to_index:
             _status("Loading data...")
+            # A saved archive CSV inside the TMS archive folder is replaced by the newest full one
+            # there (the File page's rule; this runs on Quick Start's worker thread, not Tk's).
+            saved_csv = saved.get(KEY_CSV_FILE, "")
+            quick_start_csv = self.tms_newest_archive(saved_csv) or saved_csv
             self.set_paths(
                 mem_path=saved.get(KEY_MEM_DIR, ""),
                 csp_path=saved.get(KEY_CSP_DIR, ""),
                 cmap_path=saved.get(KEY_CMAP_DIR, ""),
                 xlsx_path=saved.get(KEY_XLSX_DIR, ""),
-                csv_path=saved.get(KEY_CSV_FILE, ""),
+                csv_path=quick_start_csv,
                 mem_recursive=bool(saved.get(KEY_MEM_RECURSIVE, False)),
                 csp_recursive=bool(saved.get(KEY_CSP_RECURSIVE, False)),
                 cmap_recursive=bool(saved.get(KEY_CMAP_RECURSIVE, False)),
@@ -3923,7 +4071,7 @@ class AppController:
             summary["xlsx_dir"] = "; ".join(
                 _as_path_list(saved.get(KEY_XLSX_DIR, ""))
             )
-            summary["csv_file"] = saved.get(KEY_CSV_FILE, "")
+            summary["csv_file"] = quick_start_csv
 
         # Phase 2 — data_mode: build the frame the way the user saved
         if from_index <= 2 < to_index:
@@ -4053,30 +4201,41 @@ class AppController:
             # resolve_export_path falls back to an auto-generated name, so
             # Quick Start still produces both files for a user who has never
             # saved an export default.
-            export_paths = self.get_default_export_paths()
-            skipped = self.get_skipped_steps()
-            csv_path = "" if STEP_EXPORT_CSV in skipped else self.resolve_export_path(
-                "csv", export_paths.get("csv", ""),
-            )
-            pdf_path = "" if STEP_EXPORT_PDF in skipped else self.resolve_export_path(
-                "pdf", export_paths.get("pdf", ""),
-            )
+            # The send below is independent of the CSV and PDF: a failure on either side never
+            # marks the other as failed, and the send still runs when CSV/PDF failed (the export
+            # error is raised after it, as before).
+            export_error = None
+            try:
+                export_paths = self.get_default_export_paths()
+                skipped = self.get_skipped_steps()
+                csv_path = "" if STEP_EXPORT_CSV in skipped else self.resolve_export_path(
+                    "csv", export_paths.get("csv", ""),
+                )
+                pdf_path = "" if STEP_EXPORT_PDF in skipped else self.resolve_export_path(
+                    "pdf", export_paths.get("pdf", ""),
+                )
 
-            if csv_path:
-                _status("Exporting CSV...")
-                out = Path(csv_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                self.get_export_dataframe().to_csv(out, index=False)
+                if csv_path:
+                    _status("Exporting CSV...")
+                    out = Path(csv_path)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    self.get_export_dataframe().to_csv(out, index=False)
 
-            if pdf_path:
-                _status("Exporting PDF...")
-                from reports.pdf_renderer import render_figures_to_pdf
-                figs = self.get_report_figures()
-                render_figures_to_pdf(figs, pdf_path)
-                self.set_last_exported_pdf(pdf_path)
+                if pdf_path:
+                    _status("Exporting PDF...")
+                    from reports.pdf_renderer import render_figures_to_pdf
+                    figs = self.get_report_figures()
+                    render_figures_to_pdf(figs, pdf_path)
+                    self.set_last_exported_pdf(pdf_path)
 
-            summary["csv_export"] = csv_path
-            summary["pdf_export"] = pdf_path
+                summary["csv_export"] = csv_path
+                summary["pdf_export"] = pdf_path
+            except Exception as exc:
+                export_error = exc
+
+            self._quick_start_send(summary, _status)
+            if export_error is not None:
+                raise export_error
 
         # Phase 7 — email (opt-in, auto-send only with full saved defaults)
         if from_index <= 7 < to_index and self.is_step_skipped(STEP_EMAIL):
