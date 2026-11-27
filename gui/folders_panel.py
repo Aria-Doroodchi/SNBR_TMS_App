@@ -50,6 +50,9 @@ MSG_CHECKING = "Checking…"
 MSG_SAVED = "Saved."
 MSG_CLEARED = "Cleared."
 MSG_NOT_SAVED = "Nothing was saved. {problems}"
+MSG_NO_CHANGES = "Nothing to save: no changes."
+MSG_SAVE_FAILED = "Could not save: {error}"
+MSG_CLEAR_FAILED = "Could not clear: {error}"
 NOT_SAVED_YET = "not saved yet"
 PAIR_SOURCE_HINT = "Source folder"
 PAIR_DESTINATION_HINT = "Destination folder"
@@ -60,6 +63,9 @@ _LEVEL_COLORS = {
     "fail": ERROR_COLOR,
     "none": DISABLED_FG,
 }
+# Folders the app falls back to something for when nothing is saved (the archive CSV: the newest one in the
+# default archive folder), so "Not set" alone would be wrong.
+_FALLBACK_SLUGS = ("csv",)
 _NOTE_COLOR = "#B7791F"
 _WRAP = 820
 
@@ -257,8 +263,12 @@ class _FieldView:
         return bool(self.recursive_var.get()) if self.field.recursive_key else False
 
     def dirty(self) -> bool:
+        value = self.value()
+        normalised = self.tab.normalised(self.field, value)
         return (
-            self.tab.normalised(self.field, self.value()) != self.saved_value
+            normalised != self.saved_value
+            # a half-filled backup pair normalises away, but it is an edit Save must still look at (and refuse)
+            or (self.field.kind == "pairs" and len(normalised) != len(value))
             or (bool(self.field.recursive_key) and self.recursive() != self.saved_recursive)
         )
 
@@ -345,6 +355,18 @@ class FoldersTab(ctk.CTkFrame):
         for view in self._views.values():
             self.check(view)
 
+    def refresh_slugs(self, slugs):
+        """Show what is saved now for just these folders (another tab saved them), leaving the rest as typed."""
+        values = self._controller.folder_values()
+        for slug in slugs:
+            view = self._views.get(slug)
+            if view is None or slug not in values:
+                continue
+            value, recursive = values[slug]
+            view.set_values(value, recursive)
+            view.say("")
+            self.check(view)
+
     def check(self, view: _FieldView):
         """Re-read the status of every row of *view* off the Tk thread."""
         view.generation += 1
@@ -367,6 +389,26 @@ class FoldersTab(ctk.CTkFrame):
         if first is not None:
             first.status.configure(
                 text=folder_settings.STATUS_NOT_SET, text_color=_LEVEL_COLORS["none"])
+            if view.field.slug in _FALLBACK_SLUGS:
+                # The app falls back to something when this is empty (it looks on disk): ask off the Tk thread.
+                self._spawn(self._fallback_worker, view, view.generation)
+
+    def _fallback_worker(self, view: _FieldView, generation: int):
+        try:
+            text = self._controller.folder_not_set_text(view.field.slug)
+        except Exception:
+            text = ""
+        if text:
+            self._post(self._apply_fallback, view, generation, text)
+
+    def _apply_fallback(self, view: _FieldView, generation: int, text: str):
+        if generation != view.generation or not view.rows or not view.rows[0].is_empty():
+            return  # a newer check is on its way, or something was typed meanwhile
+        suffix = f" · {NOT_SAVED_YET}" if view.dirty() else ""
+        try:
+            view.rows[0].status.configure(text=text + suffix, text_color=_LEVEL_COLORS["none"])
+        except tkinter.TclError:
+            pass
 
     def _check_worker(self, view: _FieldView, generation: int, jobs):
         # Only plain strings go to the worker, never a row: a Tk variable must not be freed off the Tk thread.
@@ -420,6 +462,11 @@ class FoldersTab(ctk.CTkFrame):
         """Check the folders off the Tk thread; save only when every one can work."""
         if view.busy:
             return
+        if not view.dirty():
+            # Not edited: writing it would only put back what was shown, which may be older than the file
+            # (another tab saved the same default since).
+            view.say(MSG_NO_CHANGES)
+            return
         value = view.value()
         recursive = view.recursive()
         view.set_busy(True)
@@ -440,14 +487,22 @@ class FoldersTab(ctk.CTkFrame):
             self.check(view)
             return
         normalised = self.normalised(view.field, value)
-        self._controller.folder_save(view.field.slug, normalised, recursive)
+        try:
+            self._controller.folder_save(view.field.slug, normalised, recursive)
+        except OSError as exc:
+            view.say(MSG_SAVE_FAILED.format(error=exc), ERROR_COLOR)
+            return
         view.set_values(normalised, recursive and bool(normalised))
         view.say(MSG_SAVED if normalised else MSG_CLEARED, SUCCESS_COLOR)
         self.check(view)
         self._notify(view.field.slug)
 
     def on_clear(self, view: _FieldView):
-        self._controller.folder_clear(view.field.slug)
+        try:
+            self._controller.folder_clear(view.field.slug)
+        except OSError as exc:
+            view.say(MSG_CLEAR_FAILED.format(error=exc), ERROR_COLOR)
+            return
         view.set_values([] if view.field.kind in ("dirs", "pairs") else "", False)
         view.say(MSG_CLEARED, SUCCESS_COLOR)
         self.check(view)

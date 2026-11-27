@@ -184,6 +184,18 @@ class AppController:
 
         self._apply_defaults()
 
+    def _archive_csv_default(self, saved_csv) -> str:
+        """The archive CSV the app starts with: the saved one, else the newest in the default archive folder.
+
+        One rule for the start-up and for Settings > Folders (Clear goes back to it), so the Import page
+        and the Folders tab never disagree.
+        """
+        saved_csv = str(saved_csv or "")
+        if saved_csv:
+            return saved_csv
+        latest = find_latest_csv(self._CSV_ARCHIVE_DIR)
+        return str(latest) if latest is not None else ""
+
     def _apply_defaults(self):
         """Pre-populate paths from saved user defaults, then fall back to config.py."""
         saved = load_defaults()
@@ -206,11 +218,7 @@ class AppController:
         self._xlsx_paths = _as_path_list(saved.get(KEY_XLSX_DIR, ""))
         self._xlsx_recursive = bool(saved.get(KEY_XLSX_RECURSIVE, False))
 
-        self._csv_path = saved.get(KEY_CSV_FILE, "")
-        if not self._csv_path:
-            latest = find_latest_csv(self._CSV_ARCHIVE_DIR)
-            if latest is not None:
-                self._csv_path = str(latest)
+        self._csv_path = self._archive_csv_default(saved.get(KEY_CSV_FILE, ""))
 
         # Export paths
         self._default_export_csv = saved.get(KEY_EXPORT_CSV, "")
@@ -3502,16 +3510,15 @@ class AppController:
     def folder_save(self, slug: str, value, recursive: bool = False) -> None:
         """Save one folder field (an empty value clears it) and bring this session's copy in line.
 
-        Does not check the value; call ``folder_problems`` first. A saved folder turns the Quick Start step
-        that uses it back on, as saving it from the page does.
+        Does not check the value; call ``folder_problems`` first. Keeps the optional Quick Start step that
+        uses the folder as the workflow pages would (see ``_follow_folder_with_step``).
         """
         from core import folder_settings
         f = folder_settings.field(slug)
         value = folder_settings.normalise(f, value)
         folder_settings.save_value(f, value, recursive)
         self._sync_folder_memory(f, value, bool(recursive) and bool(value))
-        if value and f.quick_start_step and self.is_step_skipped(f.quick_start_step):
-            self.set_step_skipped(f.quick_start_step, False)
+        self._follow_folder_with_step(f, bool(value))
 
     def folder_clear(self, slug: str) -> None:
         """Forget one saved folder."""
@@ -3519,6 +3526,54 @@ class AppController:
         f = folder_settings.field(slug)
         folder_settings.clear_value(f)
         self._sync_folder_memory(f, [] if f.kind in ("dirs", "pairs") else "", False)
+        self._follow_folder_with_step(f, False)
+
+    # The REDCap step runs only with all four of these (the .xlsx change report is optional).
+    _REDCAP_REQUIRED_SLUGS = ("redcap_data", "redcap_dict", "redcap_template", "redcap_export")
+
+    def _follow_folder_with_step(self, f, has_value: bool) -> None:
+        """Set the Quick Start step of folder *f* the way its workflow page does when it saves the default.
+
+        * REDCap: on only when all four required folders are saved; one cleared turns it off
+          (``RedcapPanel._turning_step_off``). Saving one folder while another is empty leaves the step as it
+          was, since a first fill-in must not switch a not-yet-set-up step off.
+        * Export CSV / PDF: each follows its own folder; a saved folder turns it on, an emptied one off
+          (``ExportPanel._wants_export`` with nothing ticked).
+        * Backup & Sync: on with a saved pair, off with none (``SyncPanel._handle_next``).
+        """
+        from core import folder_settings
+        step = f.quick_start_step
+        if not step:
+            return
+        if step == STEP_REDCAP:
+            saved = load_defaults()
+            complete = all(
+                folder_settings.read_value(folder_settings.field(slug), saved)
+                for slug in self._REDCAP_REQUIRED_SLUGS
+            )
+            if not has_value:
+                skipped = True
+            elif complete:
+                skipped = False
+            else:
+                return
+        else:
+            skipped = not has_value
+        if self.is_step_skipped(step) != skipped:
+            self.set_step_skipped(step, skipped)
+
+    def folder_not_set_text(self, slug: str) -> str:
+        """What the Folders tab says for a folder with nothing saved when the app falls back to something.
+
+        Only the archive CSV does (the newest in the default archive folder, as at start-up); ``""`` for the
+        rest. Reads the disk: call off the Tk thread.
+        """
+        if slug != "csv":
+            return ""
+        latest = find_latest_csv(self._CSV_ARCHIVE_DIR)
+        if latest is None:
+            return ""
+        return f"Not set (using newest in {self._CSV_ARCHIVE_DIR}: {latest.name})"
 
     def _sync_folder_memory(self, f, value, recursive: bool) -> None:
         if f.slug == "mem":
@@ -3532,7 +3587,8 @@ class AppController:
             self._xlsx_index = None
             self._xlsx_index_key = None
         elif f.slug == "csv":
-            self._csv_path = value
+            # Cleared = the same fallback the app starts with, not "no archive".
+            self._csv_path = self._archive_csv_default(value)
         elif f.slug == "export_csv":
             self._default_export_csv = value
         elif f.slug == "export_pdf":
