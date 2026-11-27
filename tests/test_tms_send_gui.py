@@ -403,7 +403,7 @@ def test_the_tms_row_alone_is_enough_to_click_export(export_env, controller, mon
 
     assert export_env._send_box.level == LEVEL_OK
     assert not export_env.targets["csv"].exists()
-    assert export_env._status_var.get() == "Export complete."
+    assert export_env._status_var.get() == _ok_result().headline   # send only: its own headline
 
 
 def test_with_nothing_ticked_at_all_export_is_refused(export_panel, configured):
