@@ -158,6 +158,8 @@ app = BUNDLE(
         'CFBundleDisplayName': 'SNBR TMS App',
         'CFBundleShortVersionString': '1.1.2',
         'CFBundleVersion': '1.1.2',
+        'NSHumanReadableCopyright':
+            'Sunnybrook Research Institute: ALS Neurophysiology and Neuromodulation Lab',
         'NSHighResolutionCapable': True,  # crisp matplotlib on Retina displays
         'LSMinimumSystemVersion': '11.0',
         'NSAppleEventsUsageDescription':

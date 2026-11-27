@@ -91,5 +91,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='scripts/version_info/tms_app.txt',   # Properties > Details: company, copyright, version
     icon='icons/logo/logo.ico',   # the app mark; regenerate with scripts/generate_logo.py
 )
