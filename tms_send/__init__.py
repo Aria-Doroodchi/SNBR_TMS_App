@@ -12,6 +12,7 @@ Modules (the contract; see each module's docstring):
                  outbox clean-up, log.
 * ``settings`` - the ``tms_*`` keys in ``core/user_settings.py``: defaults, load/save, start date.
 * ``checks``   - "Check setup": a list of ``CheckItem``.
+* ``exclusions`` - the app's outlier bounds and manual exclusions as the bundles use them.
 * ``status``   - delivery status from the outbox, the receipts folder and the state file.
 
 Fixed values (not settings) live here so every module and the tech guide use the same numbers and the
