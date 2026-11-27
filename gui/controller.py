@@ -3740,24 +3740,50 @@ class AppController:
         )
 
     def tms_newest_archive(self, csv_path: str) -> str | None:
-        """The File page's prefill. When *csv_path* is a file inside the TMS archive folder, the newest
-        full CSV of that folder (``sender.pick_archive``); None to leave the entry alone (a CSV from
-        elsewhere, an empty path, no full CSV, or any error). Loads CSVs: call off the Tk thread."""
+        """The File page's / Quick Start's prefill. When TMS results are set up and *csv_path* is a file
+        directly inside the TMS archive folder (not in a subfolder of it), the newest full CSV of that
+        folder (``sender.pick_archive``); None to leave the entry alone (not set up, a CSV from
+        elsewhere or from a subfolder, an empty path, no full CSV, or any error). Loads CSVs: call off the
+        Tk thread. The callers decide *when* to ask (first load only, never over a path the user chose)."""
         try:
             if not (csv_path or "").strip():
                 return None
-            from tms_send import sender
             settings = self.tms_settings()
+            if not settings.configured:
+                return None
             folder = settings.archive_dir
             if folder is None:
                 return None
+            from tms_send import sender
             chosen = Path(csv_path).resolve()
-            if Path(folder).resolve() not in chosen.parents:
+            if chosen.parent != Path(folder).resolve():
                 return None
             picked = sender.pick_archive(Path(folder)).path
             return str(picked) if picked is not None else None
         except Exception:                                   # noqa: BLE001 (keep the saved name)
             return None
+
+    def tms_accept_newest_archive(self, settings, progress=None):
+        """Settings -> TMS Results -> "Accept newest data as the full archive...": hand the newest
+        ``df_*.csv`` of the archive folder to ``sender.accept_archive``. Returns a ``SendResult`` (red
+        when there is nothing to accept or the backend is too old to do it); call off the Tk thread."""
+        from gui import tms_support
+        from tms_send import ARCHIVE_FILE_PREFIX, sender
+
+        accept = getattr(sender, "accept_archive", None)
+        if accept is None:
+            return tms_support.error_result(tms_support.MSG_ACCEPT_UNAVAILABLE, tms_support.contact_todo())
+        folder = settings.archive_dir
+        newest = None
+        try:
+            if folder is not None:
+                names = sorted(p for p in Path(folder).glob(f"{ARCHIVE_FILE_PREFIX}*.csv") if p.is_file())
+                newest = names[-1] if names else None
+        except OSError:
+            newest = None
+        if newest is None:
+            return tms_support.error_result(tms_support.MSG_ACCEPT_NONE, tms_support.TODO_ACCEPT_NONE)
+        return accept(newest, settings)
 
     def _quick_start_send(self, summary: dict, status=None) -> None:
         """Quick Start's send step: the Export row's send, honouring the remembered tick.
@@ -3773,6 +3799,8 @@ class AppController:
         self.set_last_send_result(None)
         try:
             settings = self.tms_settings()
+            if not settings.configured:
+                return          # not set up on this computer: no attempt, no TMS section in the summary
             if not settings.enabled:
                 summary["tms_send_note"] = tms_support.NOTE_SEND_OFF
                 return

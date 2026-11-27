@@ -27,8 +27,7 @@ from gui.theme import (
     SUBTITLE_COLOR, SUCCESS_COLOR,
 )
 from tms_send import (CONTACT_NAME, OUTBOX_FOLDER_NAME, RECEIPTS_FOLDER_NAME)
-from tms_send import sender as tms_sender
-from tms_send.model import CHECK_FAIL, CHECK_OK, CHECK_WARN, LEVEL_ERROR, SendResult
+from tms_send.model import CHECK_FAIL, CHECK_OK, CHECK_WARN
 
 # ── Strings (kept here for the troubleshooting guide) ───────────────────────────────────────────
 
@@ -59,6 +58,8 @@ START_HELP_EDIT = (
     "Visits on or after this date are sent. Leave it empty the first time to use today's date. "
     "Type it like 2026-11-27."
 )
+START_EARLIER_TITLE = "Earlier start date"
+START_EARLIER_TEXT = "Visits from {date} on that were not sent before will be sent. Continue?"
 
 BTN_CHANGE = "Change folders…"
 BTN_SAVE = "Save"
@@ -68,6 +69,9 @@ BTN_CHECK = "Check setup"
 BTN_SEND = "Send now"
 BTN_RESEND = "Resend a visit…"
 BTN_RESEND_GO = "Resend"
+BTN_ACCEPT = "Accept newest data as the full archive…"
+BTN_ACCEPT_GO = "Accept"
+BTN_CONTINUE = "Continue"
 BTN_LOG = "Open log folder"
 BTN_COPY = "Copy support report"
 BTN_YES = "Yes"
@@ -78,6 +82,12 @@ WARN_TEXT = (
     "Changing these stops results reaching the clinic if the bridge computer isn't changed too."
 )
 WARN_CONTINUE = "Change folders"
+
+ACCEPT_TITLE = "Accept newest data"
+ACCEPT_TEXT = (
+    "This treats the newest data in the archive folder as the full archive.\n\n"
+    f"Only do this if the data is complete. Ask {CONTACT_NAME} if unsure."
+)
 
 CREATE_TITLE = "Create folder?"
 CREATE_ONE = "This folder does not exist:\n{paths}\n\nCreate it?"
@@ -98,6 +108,7 @@ MSG_BAD_VISIT_DATE = f"The visit date is not a date. {tms_support.MSG_BAD_DATE}"
 
 MSG_CHECKING = "Checking…"
 MSG_SENDING = "Sending…"
+MSG_ACCEPTING = "Checking the newest data…"
 MSG_COPIED = f"Support report copied. Paste it into an email to {CONTACT_NAME}."
 MSG_COPY_FAILED = "The support report could not be copied."
 MSG_BUSY = "Please wait…"
@@ -124,6 +135,9 @@ class TmsResultsTab(ctk.CTkFrame):
         self._settings = None
         self._busy = False
         self._editing = False
+        # Bumped whenever edit mode is left (Cancel, a refresh when the page is shown, a save): an answer from
+        # a Save that was started in an earlier edit session must not save anything.
+        self._edit_generation = 0
         self._status_generation = 0
         self._folder_vars: dict[str, ctk.StringVar] = {}
         self._start_var = ctk.StringVar()
@@ -178,6 +192,7 @@ class TmsResultsTab(ctk.CTkFrame):
         self._resend_btn = self._action_button(bar, BTN_RESEND, self._toggle_resend, 2)
         self._log_btn = self._action_button(bar, BTN_LOG, self._on_open_log, 3, track=False)
         self._copy_btn = self._action_button(bar, BTN_COPY, self._on_copy_report, 4)
+        self._accept_btn = self._action_button(bar, BTN_ACCEPT, self._on_accept_archive, 0, row=1)
 
         self._resend_frame = ctk.CTkFrame(self._body, fg_color="transparent")
         self._resend_frame.grid(row=row, column=0, sticky="w", padx=(12, 0), pady=(PAD_Y, 0))
@@ -227,13 +242,13 @@ class TmsResultsTab(ctk.CTkFrame):
         )
         return row + 1
 
-    def _action_button(self, parent, text, command, column, track: bool = True):
+    def _action_button(self, parent, text, command, column, track: bool = True, row: int = 0):
         button = ctk.CTkButton(
             parent, text=text, height=BUTTON_HEIGHT, font=FONT_BUTTON, corner_radius=CORNER_RADIUS,
             fg_color="transparent", border_width=2, border_color=ACCENT_COLOR,
             text_color=ACCENT_COLOR, hover_color=("gray90", "gray25"), command=command,
         )
-        button.grid(row=0, column=column, padx=(0, 8), pady=(0, 4))
+        button.grid(row=row, column=column, columnspan=2 if row else 1, sticky="w", padx=(0, 8), pady=(0, 4))
         if track:
             self._action_buttons.append(button)
         return button
@@ -351,6 +366,7 @@ class TmsResultsTab(ctk.CTkFrame):
             button.configure(state=state)
         self._change_btn.configure(state=state)
         self._save_btn.configure(state=state)
+        self._cancel_btn.configure(state=state)   # a Save that is checking cannot be cancelled half way
         self._resend_go_btn.configure(state=state)
         if busy:
             self._progress.grid()
@@ -456,16 +472,20 @@ class TmsResultsTab(ctk.CTkFrame):
         self._folder_vars["receipts"].set(str(settings.receipts_dir or ""))
         self._start_var.set(settings.start_date.isoformat() if settings.start_date else "")
         self._editing = True
+        self._edit_generation += 1
         self._view_frame.grid_remove()
         self._edit_frame.grid()
         self._clear_outputs()
 
     def _leave_edit_mode(self):
         self._editing = False
+        self._edit_generation += 1          # drops the answer of any Save still in flight
         self._edit_frame.grid_remove()
         self._view_frame.grid()
 
     def _on_cancel_edit(self):
+        if self._busy:
+            return
         self._leave_edit_mode()
         self._clear_outputs()
 
@@ -491,28 +511,48 @@ class TmsResultsTab(ctk.CTkFrame):
         start = None
         start_text = self._start_var.get().strip()
         if start_text:
-            start = tms_support.parse_date_text(start_text)
+            start = tms_support.parse_iso_date(start_text)    # YYYY-MM-DD only: 12/01/2026 is ambiguous
             if start is None:
                 self._say(MSG_BAD_START, ERROR_COLOR)
                 return
         archive, outbox, receipts = self._typed_folders()
+        generation = self._edit_generation
+        saved_start = self._controller.tms_settings().start_date
+        if start is not None and saved_start is not None and start < saved_start:
+            # Moving the start date back sends visits that were deliberately left out before.
+            self._ask(
+                START_EARLIER_TITLE,
+                START_EARLIER_TEXT.format(date=tms_support.short_date(start)),
+                BTN_CONTINUE, BTN_CANCEL,
+                lambda: self._begin_validate(generation, archive, outbox, receipts, start),
+                warn=True,
+            )
+            return
+        self._begin_validate(generation, archive, outbox, receipts, start)
+
+    def _begin_validate(self, generation, archive, outbox, receipts, start):
+        if self._busy or generation != self._edit_generation:
+            return
         self._set_busy(True, MSG_CHECKING)
         threading.Thread(
-            target=self._validate_worker, args=(archive, outbox, receipts, start), daemon=True,
+            target=self._validate_worker, args=(generation, archive, outbox, receipts, start),
+            daemon=True,
         ).start()
 
-    def _validate_worker(self, archive, outbox, receipts, start):
+    def _validate_worker(self, generation, archive, outbox, receipts, start):
         try:
             items = self._controller.tms_validate_folders(archive, outbox, receipts)
         except Exception:
-            tms_sender.log.exception("Checking the folders failed")
+            tms_support.log_exception("Checking the folders failed")
             items = None
-        self._post(self._after_validate, archive, outbox, receipts, start, items)
+        self._post(self._after_validate, generation, archive, outbox, receipts, start, items)
 
-    def _after_validate(self, archive, outbox, receipts, start, items):
+    def _after_validate(self, generation, archive, outbox, receipts, start, items):
         self._set_busy(False)
+        if generation != self._edit_generation:
+            return      # edit mode was left meanwhile (page change, Cancel): nothing is saved
         if items is None:
-            self._say(tms_sender.MSG_UNEXPECTED + " " + tms_sender.TODO_SUPPORT, ERROR_COLOR)
+            self._say(tms_support.unexpected_text(), ERROR_COLOR)
             return
         missing = [f for f in (archive, outbox, receipts) if f and not Path(f).exists()]
         failed = [i for i in items if i.level == CHECK_FAIL]
@@ -523,16 +563,18 @@ class TmsResultsTab(ctk.CTkFrame):
             self._say(MSG_NOT_SAVED_FIX, AMBER_COLOR)
             self._ask(
                 CREATE_TITLE, text, BTN_YES, BTN_NO,
-                lambda: self._save(archive, outbox, receipts, start, create_missing=True),
+                lambda: self._save(generation, archive, outbox, receipts, start, create_missing=True),
             )
             return
         if failed:
             self._show_items(items)
             self._say(MSG_NOT_SAVED_FIX, ERROR_COLOR)
             return
-        self._save(archive, outbox, receipts, start, create_missing=False)
+        self._save(generation, archive, outbox, receipts, start, create_missing=False)
 
-    def _save(self, archive, outbox, receipts, start, create_missing: bool):
+    def _save(self, generation, archive, outbox, receipts, start, create_missing: bool):
+        if generation != self._edit_generation:
+            return
         self._set_busy(True, MSG_CHECKING)
         threading.Thread(
             target=self._save_worker, args=(archive, outbox, receipts, start, create_missing),
@@ -544,14 +586,14 @@ class TmsResultsTab(ctk.CTkFrame):
             items = self._controller.tms_save_folders(
                 archive, outbox, receipts, start_date=start, create_missing=create_missing)
         except Exception:
-            tms_sender.log.exception("Saving the TMS folders failed")
+            tms_support.log_exception("Saving the TMS folders failed")
             items = None
         self._post(self._after_save, items)
 
     def _after_save(self, items):
         self._set_busy(False)
         if items is None:
-            self._say(tms_sender.MSG_UNEXPECTED + " " + tms_sender.TODO_SUPPORT, ERROR_COLOR)
+            self._say(tms_support.unexpected_text(), ERROR_COLOR)
             return
         self._show_items(items)
         if any(i.level == CHECK_FAIL for i in items):
@@ -609,14 +651,14 @@ class TmsResultsTab(ctk.CTkFrame):
         try:
             items = self._controller.tms_run_checks(settings)
         except Exception:
-            tms_sender.log.exception("Check setup failed")
+            tms_support.log_exception("Check setup failed")
             items = None
         self._post(self._after_checks, items)
 
     def _after_checks(self, items):
         self._set_busy(False)
         if items is None:
-            self._say(tms_sender.MSG_UNEXPECTED + " " + tms_sender.TODO_SUPPORT, ERROR_COLOR)
+            self._say(tms_support.unexpected_text(), ERROR_COLOR)
             return
         self._show_items(items)
         if all(i.level == CHECK_OK for i in items):
@@ -678,16 +720,36 @@ class TmsResultsTab(ctk.CTkFrame):
         self._post(self._after_send, result)
 
     @staticmethod
-    def _unexpected_result() -> SendResult:
-        tms_sender.log.exception("Send from the TMS Results tab failed")
-        return SendResult(level=LEVEL_ERROR, headline=tms_sender.MSG_UNEXPECTED,
-                          what_to_do=tms_sender.TODO_SUPPORT)
+    def _unexpected_result():
+        return tms_support.crash_result("Send from the TMS Results tab failed")
 
     def _after_send(self, result):
         self._set_busy(False)
         self._say("")
         self._result_box.show(result)
         self._start_status()
+
+    # ── Accept the newest data as the full archive ─────────
+
+    def _on_accept_archive(self):
+        if self._busy:
+            return
+        self._ask(ACCEPT_TITLE, ACCEPT_TEXT, BTN_ACCEPT_GO, BTN_CANCEL, self._accept_archive, warn=True)
+
+    def _accept_archive(self):
+        if self._busy:
+            return
+        self._clear_outputs()
+        self._set_busy(True, MSG_ACCEPTING)
+        settings = self._controller.tms_settings()
+        threading.Thread(target=self._accept_worker, args=(settings,), daemon=True).start()
+
+    def _accept_worker(self, settings):
+        try:
+            result = self._controller.tms_accept_newest_archive(settings, self._progress_text)
+        except Exception:
+            result = self._unexpected_result()
+        self._post(self._after_send, result)
 
     # ── Log folder and support report ──────────────────────
 
@@ -706,11 +768,11 @@ class TmsResultsTab(ctk.CTkFrame):
             try:
                 items = self._controller.tms_run_checks(settings)
             except Exception:
-                tms_sender.log.exception("Check setup failed while making the support report")
+                tms_support.log_exception("Check setup failed while making the support report")
                 items = None
             text = self._controller.tms_support_report(settings, items)
         except Exception:
-            tms_sender.log.exception("Support report failed")
+            tms_support.log_exception("Support report failed")
             text = None
         self._post(self._after_report, text)
 

@@ -19,8 +19,8 @@ from gui import tms_support
 AMBER_COLOR = "#F39C12"
 
 LABEL_VISITS = "Visits: {labels}"
-LABEL_LATER = "{count} more {visits} will go on the next send."
-LABEL_SLIDES = "Some slides could not be drawn for: {labels}. The details are in the log."
+LABEL_LATER = tms_support.LATER_TEXT
+LABEL_SLIDES = tms_support.SLIDES_TEXT
 LABEL_WHAT_TO_DO = "What to do"
 BUTTON_DETAILS = "Details"
 BUTTON_DETAILS_TIP = "Opens the folder with the log file."
@@ -122,5 +122,4 @@ class SendResultBox(ctk.CTkFrame):
         if self._open_log is not None:
             self._open_log()
         else:
-            from tms_send import sender
-            tms_support.open_folder(sender.log_path().parent)
+            tms_support.open_folder(tms_support.log_folder())
