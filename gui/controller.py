@@ -1136,7 +1136,7 @@ class AppController:
     # ── Applying exclusions ───────────────────────────────
 
     def _measure_excluded_df(
-        self, df: pd.DataFrame | None, *, exempt_id=None,
+        self, df: pd.DataFrame | None, *, exempt_id=None, use_outlier_bounds: bool = True,
     ) -> pd.DataFrame | None:
         """Return a copy of *df* with excluded test columns blanked (NaN).
 
@@ -1155,10 +1155,13 @@ class AppController:
         *exempt_id* skips one participant entirely (for both mechanisms) — used
         when plotting so the selected participant's own traces still render
         (they are already dropped from cohort means by the plotting layer).
+
+        *use_outlier_bounds* False applies the per-participant exclusions only (the TMS send's frame: the
+        clinic's slides apply the bounds themselves, to the cohort, and keep the visit's own values).
         """
         if df is None or "ID" not in df.columns:
             return df
-        if not self._excluded_tests and not self._outlier_bounds:
+        if not self._excluded_tests and not (use_outlier_bounds and self._outlier_bounds):
             return df
 
         exempt = None
@@ -1186,7 +1189,8 @@ class AppController:
                 ids.isin(manual_pids) if manual_pids
                 else pd.Series(False, index=df.index)
             )
-            row_mask = row_mask | self._outlier_row_mask(df, measure)
+            if use_outlier_bounds:
+                row_mask = row_mask | self._outlier_row_mask(df, measure)
             if exempt is not None:
                 row_mask = row_mask & (ids != exempt)
             if not row_mask.any():
@@ -1313,7 +1317,18 @@ class AppController:
         """
         if self._dataframe is None:
             return None
-        df = self._measure_excluded_df(self._dataframe)
+        return self._export_frame(self._measure_excluded_df(self._dataframe))
+
+    def get_archive_dataframe(self) -> pd.DataFrame | None:
+        """The frame the TMS send uses: ``get_export_dataframe()`` with only the *manual* exclusions
+        applied, not the cohort outlier bounds. The clinic's slides compare the visit's own values with
+        the cohort after the bounds, so the outlier visit must keep its own values here (``tms_send``
+        applies the bounds to the cohort itself). The plain CSV/PDF exports do not use this."""
+        if self._dataframe is None:
+            return None
+        return self._export_frame(self._measure_excluded_df(self._dataframe, use_outlier_bounds=False))
+
+    def _export_frame(self, df: pd.DataFrame) -> pd.DataFrame:
         # When the data came from a schema-stale archive that was NOT re-parsed
         # (the fast "archive as-is" path), the newer parser columns (e.g. SR/SD)
         # are present-but-empty. Exporting them would yield a CSV whose header
@@ -3658,13 +3673,13 @@ class AppController:
     def tms_plan_for_export(self, settings):
         """The "Will send: ..." plan for the Export page (reloads a CSV: call off the Tk thread)."""
         from tms_send import sender
-        return sender.plan_for_export_page(settings, self.get_export_dataframe())
+        return sender.plan_for_export_page(settings, self.get_archive_dataframe())
 
     def tms_export_all_send(self, settings, progress=None):
         """Export All's send step, from the in-memory export frame. Returns a ``SendResult`` (refusals
         come back as a red one, never an exception), or None when there is no data frame to send."""
         from tms_send import sender
-        df = self.get_export_dataframe()
+        df = self.get_archive_dataframe()
         if df is None and settings.configured:
             return None
         return sender.export_all_send(df, settings, progress)
