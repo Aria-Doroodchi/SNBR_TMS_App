@@ -132,9 +132,8 @@ def _isolate_tms_send(tmp_path, monkeypatch):
       do not depend on the machine running the tests. A test that needs OneDrive sets them itself
       (``monkeypatch.setenv``), which runs after this fixture.
     """
-    home = tmp_path / "tms_send_home"
-    home.mkdir(exist_ok=True)
-    monkeypatch.setenv("SNBR_TMS_SEND_HOME", str(home))
+    # Not created here: ``tms_send`` makes it when it first writes, and some tests assert it stays absent.
+    monkeypatch.setenv("SNBR_TMS_SEND_HOME", str(tmp_path / "tms_send_home"))
     for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
         monkeypatch.delenv(var, raising=False)
     yield
