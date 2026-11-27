@@ -344,7 +344,10 @@ def test_a_stale_check_cannot_overwrite_a_newer_one(tab, tmp_path):
 
 def _save(tab, slug, *rows, recursive=False):
     view = tab._views[slug]
+    saved, saved_recursive = tab._controller.folder_values()[slug]
     view.set_values([] if view.field.kind in ("dirs", "pairs") else "", False)
+    # Empty boxes, but the baseline is what is really saved (as on screen), so "unchanged" means unchanged.
+    view.saved_value, view.saved_recursive = saved, saved_recursive
     for index, values in enumerate(rows):
         if index >= len(view.rows):
             view.add_row()
@@ -723,14 +726,15 @@ def test_saving_a_folder_turns_its_quick_start_step_back_on(tab, controller, tmp
     assert not controller.is_step_skipped(us.STEP_SYNC)
 
 
-def test_clearing_a_folder_does_not_touch_the_skipped_steps(tab, controller, tmp_path):
+def test_clearing_a_folder_only_touches_its_own_step(tab, controller, tmp_path):
     _save(tab, "export_pdf", _folder(tmp_path, "pdf"))
     controller.set_step_skipped(us.STEP_EMAIL, True)
 
     tab.on_clear(tab._views["export_pdf"])
 
     assert controller.is_step_skipped(us.STEP_EMAIL)
-    assert not controller.is_step_skipped(us.STEP_EXPORT_PDF)
+    assert controller.is_step_skipped(us.STEP_EXPORT_PDF)
+    assert not controller.is_step_skipped(us.STEP_EXPORT_CSV)
 
 
 def test_remove_row_keeps_one_blank_row_and_the_x_button_removes_the_others(tab, tmp_path):
@@ -742,3 +746,197 @@ def test_remove_row_keeps_one_blank_row_and_the_x_button_removes_the_others(tab,
     view.remove_row(view.rows[0])
 
     assert len(view.rows) == 1 and view.value() == []
+
+
+# ── review fixes: stale tabs, Quick Start steps, write errors, archive CSV fallback ───────────────
+
+
+def test_saving_the_hand_off_folders_on_the_new_visit_tab_refreshes_the_folders_tab(host, controller, tmp_path):
+    from gui.settings_panel import SettingsPanel
+
+    panel = SettingsPanel(host, controller, on_back=lambda: None)
+    _direct(panel._folders)
+    panel.refresh()
+    mine = _folder(tmp_path, "mine")
+    for var in panel._new_visits._path_vars.values():
+        var.set(mine)
+
+    assert panel._new_visits._save()  # no panel.refresh(): the save itself brings the Folders tab along
+
+    for slug in ("handoff_export", "handoff_import", "handoff_reports"):
+        view = panel._folders._views[slug]
+        assert view.value() == mine and not view.dirty()
+
+
+def test_a_later_save_on_folders_cannot_put_the_old_hand_off_folder_back(host, controller, tmp_path):
+    from gui.settings_panel import SettingsPanel
+
+    panel = SettingsPanel(host, controller, on_back=lambda: None)
+    _direct(panel._folders)
+    panel.refresh()
+    old = _folder(tmp_path, "old")
+    _save(panel._folders, "handoff_reports", old)
+    new = _folder(tmp_path, "new")
+    panel._new_visits._path_vars["reports_dir"].set(new)
+    assert panel._new_visits._save()
+
+    panel._folders.on_save(panel._folders._views["handoff_reports"])
+
+    assert us.load_defaults()[us.KEY_HANDOFF_REPORTS_DIR] == new
+
+
+def test_save_does_not_write_a_folder_the_user_did_not_edit(tab, controller, tmp_path, monkeypatch):
+    mine = _folder(tmp_path, "mine")
+    _save(tab, "export_csv", mine)
+    written = []
+    monkeypatch.setattr(controller, "folder_save", lambda *a, **k: written.append(a))
+    view = tab._views["export_csv"]
+
+    tab.on_save(view)
+
+    assert written == []
+    assert view.message.cget("text") == "Nothing to save: no changes."
+    assert not view.busy
+
+
+def _fill_redcap(tab, tmp_path, skip=()):
+    for slug in ("redcap_data", "redcap_dict", "redcap_template", "redcap_export"):
+        if slug not in skip:
+            _save(tab, slug, _folder(tmp_path, slug))
+
+
+def test_redcap_step_comes_back_only_when_all_four_folders_are_set(tab, controller, tmp_path):
+    controller.set_step_skipped(us.STEP_REDCAP, True)
+
+    _fill_redcap(tab, tmp_path, skip=("redcap_export",))
+    assert controller.is_step_skipped(us.STEP_REDCAP), "three of four is not enough"
+
+    _save(tab, "redcap_export", _folder(tmp_path, "redcap_export"))
+    assert not controller.is_step_skipped(us.STEP_REDCAP)
+
+
+def test_clearing_one_required_redcap_folder_turns_the_step_off(tab, controller, tmp_path):
+    _fill_redcap(tab, tmp_path)
+    assert not controller.is_step_skipped(us.STEP_REDCAP)
+
+    tab.on_clear(tab._views["redcap_dict"])
+
+    assert controller.is_step_skipped(us.STEP_REDCAP)
+
+
+def test_saving_one_required_redcap_folder_blank_turns_the_step_off(tab, controller, tmp_path):
+    _fill_redcap(tab, tmp_path)
+
+    _save(tab, "redcap_template", "")
+
+    assert controller.is_step_skipped(us.STEP_REDCAP)
+
+
+def test_the_optional_redcap_change_report_folder_does_not_move_the_step(tab, controller, tmp_path):
+    _fill_redcap(tab, tmp_path)
+
+    tab.on_clear(tab._views["redcap_xlsx"])
+    assert not controller.is_step_skipped(us.STEP_REDCAP)
+
+
+def test_export_steps_follow_the_export_pages_rule_per_folder(tab, controller, tmp_path):
+    controller.set_step_skipped(us.STEP_EXPORT_CSV, True)
+    controller.set_step_skipped(us.STEP_EXPORT_PDF, True)
+
+    _save(tab, "export_csv", _folder(tmp_path, "csv"))
+    assert not controller.is_step_skipped(us.STEP_EXPORT_CSV)
+    assert controller.is_step_skipped(us.STEP_EXPORT_PDF)
+
+    _save(tab, "export_pdf", _folder(tmp_path, "pdf"))
+    tab.on_clear(tab._views["export_csv"])
+    assert controller.is_step_skipped(us.STEP_EXPORT_CSV)
+    assert not controller.is_step_skipped(us.STEP_EXPORT_PDF)
+
+    tab.on_clear(tab._views["export_pdf"])
+    assert {us.STEP_EXPORT_CSV, us.STEP_EXPORT_PDF} <= controller.get_skipped_steps()
+
+
+def test_backup_step_follows_the_sync_pages_rule(tab, controller, tmp_path):
+    src, dst = _folder(tmp_path, "s"), _folder(tmp_path, "d")
+    controller.set_step_skipped(us.STEP_SYNC, True)
+
+    _save(tab, "sync", (src, dst))
+    assert not controller.is_step_skipped(us.STEP_SYNC)
+
+    tab.on_clear(tab._views["sync"])
+    assert controller.is_step_skipped(us.STEP_SYNC)
+
+
+def test_a_settings_write_error_on_save_shows_in_the_error_colour(tab, controller, tmp_path, monkeypatch):
+    from gui.theme import ERROR_COLOR
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(controller, "folder_save", broken)
+    monkeypatch.setattr(controller, "folder_clear", broken)
+    view = tab._views["export_csv"]
+    _type(view, _folder(tmp_path, "x"))
+
+    tab.on_save(view)
+    assert "Could not save: disk full" in view.message.cget("text")
+    assert view.message.cget("text_color") == ERROR_COLOR
+    assert not view.busy and view.dirty()  # nothing pretended to be saved
+
+    tab.on_clear(view)
+    assert "Could not clear: disk full" in view.message.cget("text")
+    assert view.message.cget("text_color") == ERROR_COLOR
+
+
+@pytest.fixture
+def archive(controller, tmp_path, monkeypatch):
+    folder = tmp_path / "archive"
+    folder.mkdir()
+    (folder / "SNBR_Data_202601010000.csv").write_text("a")
+    newest = folder / "SNBR_Data_202602020000.csv"
+    newest.write_text("b")
+    monkeypatch.setattr(AppController, "_CSV_ARCHIVE_DIR", folder)
+    return folder, newest
+
+
+def test_folders_says_which_archive_csv_the_app_uses_when_none_is_saved(host, archive):
+    from gui.folders_panel import FoldersTab
+
+    folder, newest = archive
+    controller = AppController()  # started after the archive existed: the Import page's fallback
+    folders = _direct(FoldersTab(host, controller))
+    folders.refresh()
+
+    assert _status(folders._views["csv"]) == f"Not set (using newest in {folder}: {newest.name})"
+    assert controller._csv_path == str(newest)
+
+
+def test_clearing_the_archive_csv_goes_back_to_the_start_up_fallback(host, archive, tmp_path):
+    from gui.folders_panel import FoldersTab
+
+    folder, newest = archive
+    controller = AppController()
+    mine = tmp_path / "mine.csv"
+    mine.write_text("c")
+    folders = _direct(FoldersTab(host, controller))
+    folders.refresh()
+    _save(folders, "csv", str(mine))
+    assert controller._csv_path == str(mine)
+
+    folders.on_clear(folders._views["csv"])
+
+    assert controller._csv_path == str(newest)
+    assert _status(folders._views["csv"]).startswith("Not set (using newest in ")
+    assert AppController()._csv_path == str(newest)  # what the next start-up does too
+
+
+def test_with_no_archive_at_all_the_csv_says_plain_not_set(host, controller, tmp_path, monkeypatch):
+    from gui.folders_panel import FoldersTab
+
+    monkeypatch.setattr(AppController, "_CSV_ARCHIVE_DIR", tmp_path / "nothing_here")
+    folders = _direct(FoldersTab(host, controller))
+    folders.refresh()
+    folders.on_clear(folders._views["csv"])
+
+    assert _status(folders._views["csv"]) == "Not set"
+    assert controller._csv_path == ""

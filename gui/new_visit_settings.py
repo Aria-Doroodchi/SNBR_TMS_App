@@ -52,9 +52,12 @@ _MAX_ROWS_SHOWN = 200
 class NewVisitSettingsTab(ctk.CTkFrame):
     """The second tab of the Settings page."""
 
-    def __init__(self, parent, controller):
+    def __init__(self, parent, controller, on_folders_saved=None):
         super().__init__(parent, fg_color="transparent")
         self._controller = controller
+        # Called after the three folders were saved here, so the Folders tab shows them (and a later
+        # Save there cannot put an older value back).
+        self._on_folders_saved = on_folders_saved
         self._busy = False
         self._path_vars: dict[str, ctk.StringVar] = {}
         self._graph_vars: dict[str, dict[str, ctk.BooleanVar]] = {}
@@ -324,6 +327,8 @@ class NewVisitSettingsTab(ctk.CTkFrame):
         if problems:
             self.show_message("\n".join(problems), error=True)
             return False
+        if self._on_folders_saved is not None:
+            self._on_folders_saved()
         return True
 
     def _on_save(self):

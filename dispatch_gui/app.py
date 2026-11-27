@@ -65,7 +65,8 @@ _PATH_KINDS = {
     # Written to, but NOT created when missing: handoff.visit_list.AppendOnlyList.append raises on a missing
     # folder on purpose (a typo'd path must not start a second, empty list the lab never reads), and
     # validate_settings refuses it. So the status line says "Not found", never "will be created".
-    "handoff_sri_list_dir": ps.KIND_DIR,
+    # It is also written to, so a read-only folder says "Can't write here" (and Save refuses it).
+    "handoff_sri_list_dir": ps.KIND_EXISTING_WRITE_DIR,
 }
 
 _STATUS_COLOR = {
@@ -116,6 +117,8 @@ class DispatchApp(ctk.CTk):
 
         self._controller = controller or DispatchController()
         self._busy = False
+        self._saving = False    # Settings > Save is checking the folders off the Tk thread
+        self._save_seq = 0
         self._row_vars: list[tuple[ctk.BooleanVar, object]] = []   # (var, WorklistItem)
         self._entry_buttons: list[tuple[object, ctk.CTkButton]] = []   # (BatchEntry, button)
         self._part_buttons: list[tuple[object, ctk.CTkButton]] = []    # (Part, button)
@@ -525,8 +528,29 @@ class DispatchApp(ctk.CTk):
         return values
 
     def _on_save_settings(self):
+        """Validate (it writes probe files, so off the Tk thread) and save; Save is off meanwhile."""
+        if self._saving:
+            return
+        self._saving = True
+        self._save_seq += 1
+        seq = self._save_seq
         values = self._settings_values()
-        problems = self._controller.save_settings(values)
+        self._save_btn.configure(state="disabled")
+        self._settings_msg.configure(text="Checking...", text_color=SUBTITLE_COLOR)
+
+        def work():
+            try:
+                return self._controller.save_settings(values)
+            except Exception as exc:  # e.g. the settings file cannot be written: say so, free the button
+                return [f"Could not save the settings: {exc}"]
+
+        self._run_in_thread(work, lambda problems: self._after_save_settings(seq, problems))
+
+    def _after_save_settings(self, seq: int, problems: list[str]):
+        if seq != self._save_seq:
+            return  # a newer save superseded this one
+        self._saving = False
+        self._save_btn.configure(state="disabled" if self._busy else "normal")
         if problems:
             self._settings_msg.configure(text="\n".join(problems), text_color=ERROR_COLOR)
             return

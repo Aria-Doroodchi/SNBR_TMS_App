@@ -80,7 +80,8 @@ class SettingsPanel(ctk.CTkFrame):
 
         new_visits.grid_columnconfigure(0, weight=1)
         new_visits.grid_rowconfigure(0, weight=1)
-        self._new_visits = NewVisitSettingsTab(new_visits, self._controller)
+        self._new_visits = NewVisitSettingsTab(
+            new_visits, self._controller, on_folders_saved=self._handoff_folders_saved)
         self._new_visits.grid(row=0, column=0, sticky="nsew")
 
         tms_results.grid_columnconfigure(0, weight=1)
@@ -126,6 +127,10 @@ class SettingsPanel(ctk.CTkFrame):
         self._tms_results.refresh()
         self._folders.refresh()
         self._refresh_summary()
+
+    def _handoff_folders_saved(self):
+        """The new-visit tab saved the hand-off folders: the Folders tab shows the saved values."""
+        self._folders.refresh_slugs(("handoff_export", "handoff_import", "handoff_reports"))
 
     def _folder_changed(self, slug: str):
         """A folder was saved or cleared on the Folders tab: the other tabs follow."""

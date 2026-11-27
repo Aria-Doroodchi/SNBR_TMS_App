@@ -44,6 +44,7 @@ DEBOUNCE_MS = 400
 
 KIND_FILE = "file"        # an existing file the app reads
 KIND_DIR = "dir"          # a folder the app reads
+KIND_EXISTING_WRITE_DIR = "xwdir"  # a folder the app writes into that must already exist (never created)
 KIND_WRITE_DIR = "wdir"   # a folder the app writes into (created if missing)
 KIND_WRITE_FILE = "wfile"  # a file the app appends to (file and folder created if missing)
 
@@ -88,6 +89,10 @@ def check_path(value: str, kind: str) -> str:
             return STATUS_FOUND if p.is_file() else STATUS_NOT_FOUND
         if kind == KIND_DIR:
             return STATUS_FOUND if p.is_dir() else STATUS_NOT_FOUND
+        if kind == KIND_EXISTING_WRITE_DIR:
+            if not p.is_dir():
+                return STATUS_NOT_FOUND
+            return STATUS_FOUND if can_write_folder(p) else STATUS_CANT_WRITE
         if kind == KIND_WRITE_DIR:
             if p.is_dir():
                 return STATUS_FOUND if can_write_folder(p) else STATUS_CANT_WRITE

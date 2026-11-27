@@ -6,6 +6,7 @@ Hidden windows only; the status worker is run synchronously so nothing races.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -142,6 +143,9 @@ def dispatch_window(tmp_path, monkeypatch):
     monkeypatch.setattr(ds, "_SETTINGS_FILE", tmp_path / "settings.json")
     from dispatch_gui import app as dapp
     monkeypatch.setattr(dps.PathStatusLines, "_run", lambda self, work, done: done(work()))
+    # Save runs its check on a worker; here it runs and hands back in place (one test keeps the real split).
+    monkeypatch.setattr(dapp.DispatchApp, "_run_in_thread",
+                        lambda self, work, done: self._deliver(done, work()))
     try:
         win = dapp.DispatchApp()
     except Exception as exc:  # pragma: no cover
@@ -208,6 +212,8 @@ def clinical_window(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "_SETTINGS_FILE", tmp_path / "settings.json")
     from clinical_gui import app as capp
     monkeypatch.setattr(cps.PathStatusLines, "_run", lambda self, work, done: done(work()))
+    monkeypatch.setattr(capp.ClinicalApp, "_run_in_thread",
+                        lambda self, work, done, on_error=None: self._deliver(done, on_error or self._on_error, work()))
     try:
         win = capp.ClinicalApp(autoload=False)
     except Exception as exc:  # pragma: no cover
@@ -232,3 +238,109 @@ def test_clinical_window_status_lines(clinical_window, tmp_path, monkeypatch):
     assert lines.text["csv_path"] == "Found"
     assert lines.text["roster_path"] == "Not found"
     assert lines.text["export_dir"] == "Can't write here"
+
+
+# -- Save: the check runs off the Tk thread --------------------------------------
+
+def test_existing_write_folder_status(mod, tmp_path, monkeypatch):
+    kind = mod.KIND_EXISTING_WRITE_DIR
+    assert mod.check_path(str(tmp_path), kind) == "Found"
+    assert mod.check_path(str(tmp_path / "new"), kind) == "Not found"  # never "will be created"
+    assert mod.check_path("  ", kind) == mod.STATUS_NOT_SET
+    _no_write(monkeypatch, mod, tmp_path)
+    assert mod.check_path(str(tmp_path), kind) == "Can't write here"
+
+
+def test_dispatch_save_refuses_a_sent_list_folder_it_cannot_write_to(tmp_path, monkeypatch):
+    monkeypatch.setattr(ds, "_SETTINGS_FILE", tmp_path / "settings.json")
+    from dispatch_gui.controller import DispatchController
+    controller = DispatchController()
+    sri = tmp_path / "sri"
+    sri.mkdir()
+    values = {ds.KEY_SRI_LIST_DIR: str(sri)}
+    assert controller.validate(values) == []
+
+    _no_write(monkeypatch, dps, sri)
+    problems = controller.validate(values)
+    assert len(problems) == 1 and problems[0].startswith("Can't write to the sent list folder")
+    assert controller.save_settings(values) == problems
+    assert ds.load_settings().get(ds.KEY_SRI_LIST_DIR, "") == ""
+    # a folder that is missing keeps its single, existing message (no second one about writing)
+    gone = {ds.KEY_SRI_LIST_DIR: str(tmp_path / "gone")}
+    assert controller.validate(gone) == [f"Sent list folder not found: {tmp_path / 'gone'}"]
+
+
+def test_dispatch_window_sent_list_folder_says_cant_write_here(dispatch_window, tmp_path, monkeypatch):
+    _no_write(monkeypatch, dps, tmp_path)
+    dispatch_window._setting_vars["handoff_sri_list_dir"].set(str(tmp_path))
+    dispatch_window._path_lines.refresh("handoff_sri_list_dir")
+    assert dispatch_window._path_lines.text["handoff_sri_list_dir"] == "Can't write here"
+
+
+def _held_save(win, monkeypatch):
+    """Replace the worker hand-off by one that waits, so the state while the check runs can be seen."""
+    held = []
+    monkeypatch.setattr(type(win), "_run_in_thread", lambda self, work, done: held.append((work, done)))
+    return held
+
+
+def _finish(win, held):
+    work, done = held.pop(0)
+    win._deliver(done, work()) if type(win).__name__ == "DispatchApp" else win._deliver(done, win._on_error, work())
+
+
+@pytest.mark.parametrize("which", ["dispatch", "clinical"])
+def test_save_checks_on_a_worker_with_save_off_and_a_second_click_ignored(
+    which, dispatch_window, clinical_window, tmp_path, monkeypatch,
+):
+    win = dispatch_window if which == "dispatch" else clinical_window
+    held = _held_save(win, monkeypatch)
+    threads = []
+    real = win._controller.save_settings
+
+    def spy(values):
+        threads.append(threading.current_thread())
+        return real(values)
+
+    monkeypatch.setattr(win._controller, "save_settings", spy)
+
+    win._on_save_settings()
+    assert win._save_btn.cget("state") == "disabled"
+    assert win._settings_msg.cget("text") == "Checking..."
+    assert threads == [] and len(held) == 1  # nothing ran yet, in particular nothing on this thread
+    win._on_save_settings()
+    assert len(held) == 1  # the second click did nothing
+
+    _finish(win, held)
+    assert win._settings_msg.cget("text") == "Saved."
+    assert win._save_btn.cget("state") == "normal"
+
+
+@pytest.mark.parametrize("which", ["dispatch", "clinical"])
+def test_save_refusal_and_a_write_error_both_free_the_button(
+    which, dispatch_window, clinical_window, tmp_path, monkeypatch,
+):
+    win = dispatch_window if which == "dispatch" else clinical_window
+    folder_key = "identified_dir" if which == "dispatch" else "export_dir"
+    mod = dps if which == "dispatch" else cps
+    _no_write(monkeypatch, mod, tmp_path)
+    win._setting_vars[folder_key].set(str(tmp_path))
+    win._on_save_settings()
+    assert "Can't write to the" in win._settings_msg.cget("text")
+    assert win._save_btn.cget("state") == "normal" and not win._saving
+
+    def broken(values):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(win._controller, "save_settings", broken)
+    win._on_save_settings()
+    assert "disk full" in win._settings_msg.cget("text")
+    assert win._save_btn.cget("state") == "normal" and not win._saving
+
+
+def test_save_result_for_a_superseded_save_is_dropped(dispatch_window):
+    win = dispatch_window
+    win._saving = True
+    win._save_seq = 5
+    win._after_save_settings(4, [])
+    assert win._saving and win._settings_msg.cget("text") != "Saved."
