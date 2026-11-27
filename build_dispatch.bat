@@ -73,4 +73,4 @@ echo  Output: %EXE%
 echo  Install on the machine that has the enrolment workbook.
 echo ============================================
 
-pause
+if not defined NOPAUSE pause

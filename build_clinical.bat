@@ -73,4 +73,4 @@ echo  Output: %EXE%
 echo  Install on the clinical collaborators' machines; it needs the archive CSV and the enrolment workbook.
 echo ============================================
 
-pause
+if not defined NOPAUSE pause
