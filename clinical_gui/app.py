@@ -25,6 +25,7 @@ from gui import macos_tk
 # its constructor. No-op except on macOS with Tk 9 (see gui/macos_tk.py).
 macos_tk.apply()
 
+from clinical_gui import path_status as ps
 from clinical_gui.controller import ClinicalController
 from clinical_gui.graphs_panel import ClinicalGraphsPanel
 from gui.page_shell import FOOTER_BORDER_COLOR, FOOTER_FG_COLOR
@@ -43,6 +44,13 @@ _S = {
     "col_patient_name": ("Patient Name column header", "text"),
     "col_mrn": ("MRN column header", "text"),
     "export_dir": ("Default export folder (reports and figures)", "dir"),
+}
+
+# Which settings are paths, and how the app uses each (see path_status).
+_PATH_KINDS = {
+    "csv_path": ps.KIND_FILE,
+    "roster_path": ps.KIND_FILE,
+    "export_dir": ps.KIND_WRITE_DIR,
 }
 
 _WARN_COLOR = "#B7791F"
@@ -313,7 +321,9 @@ class ClinicalApp(ctk.CTk):
         scroll.grid_columnconfigure(1, weight=1)
 
         settings = self._controller.settings
-        for row, (key, (label, kind)) in enumerate(_S.items()):
+        self._path_lines = ps.PathStatusLines(self, _PATH_KINDS, self._setting_vars)
+        for index, (key, (label, kind)) in enumerate(_S.items()):
+            row = index * 2
             ctk.CTkLabel(scroll, text=label, font=FONT_BODY, anchor="w").grid(
                 row=row, column=0, sticky="w", padx=(0, PAD_Y), pady=4,
             )
@@ -329,8 +339,10 @@ class ClinicalApp(ctk.CTk):
                     fg_color="transparent", border_width=1,
                     command=lambda k=key, kd=kind: self._browse(k, kd),
                 ).grid(row=row, column=2, padx=(6, 0), pady=4)
+            if key in _PATH_KINDS:
+                self._path_lines.add(scroll, key, row + 1)
 
-        row = len(_S)
+        row = len(_S) * 2
         ctk.CTkLabel(
             scroll,
             text="The archive CSV is the full data frame the analysis app exports; the "
@@ -349,6 +361,7 @@ class ClinicalApp(ctk.CTk):
             scroll, text="", font=FONT_SMALL, anchor="w", wraplength=900, justify="left",
         )
         self._settings_msg.grid(row=row, column=1, columnspan=2, sticky="w", pady=(PAD_Y, 0))
+        self._path_lines.refresh_all()
 
     def _browse(self, key: str, kind: str):
         var = self._setting_vars[key]
@@ -369,6 +382,8 @@ class ClinicalApp(ctk.CTk):
             chosen = filedialog.askdirectory(initialdir=current or None)
         if chosen:
             var.set(chosen)
+            if key in _PATH_KINDS:
+                self._path_lines.refresh(key)
 
     def _settings_values(self) -> dict:
         return {key: var.get().strip() for key, var in self._setting_vars.items()}
@@ -379,6 +394,7 @@ class ClinicalApp(ctk.CTk):
             self._settings_msg.configure(text="\n".join(problems), text_color=ERROR_COLOR)
             return
         self._settings_msg.configure(text="Saved.", text_color=SUCCESS_COLOR)
+        self._path_lines.refresh_all()
         self._set_status("Settings saved.")
         if not self._controller.missing_configuration():
             self._tabs.set("Report")

@@ -32,6 +32,7 @@ from gui import macos_tk
 # its constructor. No-op except on macOS with Tk 9 (see gui/macos_tk.py).
 macos_tk.apply()
 
+from dispatch_gui import path_status as ps
 from dispatch_gui.controller import DispatchController
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,
@@ -52,6 +53,16 @@ _S = {
     "size_cap_mb": ("Size cap per part folder (MB)", "int"),
     "handoff_lab_list_dir": ("Hand-off: read the lab's list from (folder)", "dir"),
     "handoff_sri_list_dir": ("Hand-off: write the sent list to (folder)", "dir"),
+}
+
+# Which settings are paths, and how the app uses each (see path_status).
+_PATH_KINDS = {
+    "roster_path": ps.KIND_FILE,
+    "reports_dir": ps.KIND_DIR,
+    "identified_dir": ps.KIND_WRITE_DIR,
+    "ledger_path": ps.KIND_WRITE_FILE,
+    "handoff_lab_list_dir": ps.KIND_DIR,
+    "handoff_sri_list_dir": ps.KIND_WRITE_DIR,
 }
 
 _STATUS_COLOR = {
@@ -435,7 +446,9 @@ class DispatchApp(ctk.CTk):
         scroll.grid_columnconfigure(1, weight=1)
 
         settings = self._controller.settings
-        for row, (key, (label, kind)) in enumerate(_S.items()):
+        self._path_lines = ps.PathStatusLines(self, _PATH_KINDS, self._setting_vars)
+        for index, (key, (label, kind)) in enumerate(_S.items()):
+            row = index * 2
             ctk.CTkLabel(scroll, text=label, font=FONT_BODY, anchor="w").grid(
                 row=row, column=0, sticky="w", padx=(0, PAD_Y), pady=4,
             )
@@ -455,8 +468,10 @@ class DispatchApp(ctk.CTk):
                     fg_color="transparent", border_width=1,
                     command=lambda k=key, kd=kind: self._browse(k, kd),
                 ).grid(row=row, column=2, padx=(6, 0), pady=4)
+            if key in _PATH_KINDS:
+                self._path_lines.add(scroll, key, row + 1)
 
-        row = len(_S)
+        row = len(_S) * 2
         ctk.CTkLabel(
             scroll,
             text="The identified folder is refused if it sits inside a backup/sync source of the "
@@ -475,6 +490,7 @@ class DispatchApp(ctk.CTk):
             scroll, text="", font=FONT_SMALL, anchor="w", wraplength=900, justify="left",
         )
         self._settings_msg.grid(row=row, column=1, columnspan=2, sticky="w", pady=(PAD_Y, 0))
+        self._path_lines.refresh_all()
 
     def _browse(self, key: str, kind: str):
         var = self._setting_vars[key]
@@ -496,6 +512,8 @@ class DispatchApp(ctk.CTk):
             chosen = filedialog.askdirectory(initialdir=current or None)
         if chosen:
             var.set(chosen)
+            if key in _PATH_KINDS:
+                self._path_lines.refresh(key)
 
     def _settings_values(self) -> dict:
         values = {}
@@ -510,6 +528,7 @@ class DispatchApp(ctk.CTk):
             self._settings_msg.configure(text="\n".join(problems), text_color=ERROR_COLOR)
             return
         self._settings_msg.configure(text="Saved.", text_color=SUCCESS_COLOR)
+        self._path_lines.refresh_all()
         self._set_status("Settings saved.")
 
     # -- actions -----------------------------------------------------------------
