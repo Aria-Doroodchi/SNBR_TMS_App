@@ -8,6 +8,8 @@ from gui.theme import (
     BUTTON_HEIGHT, CORNER_RADIUS,
 )
 from gui.page_shell import resolve_footer
+from gui.send_result_box import SendResultBox
+from gui import tms_support
 
 
 class FinishPanel(ctk.CTkFrame):
@@ -36,9 +38,14 @@ class FinishPanel(ctk.CTkFrame):
             text="Your exports are complete. What would you like to do next?",
             font=FONT_SUBTITLE,
             text_color=SUBTITLE_COLOR,
-        ).pack(pady=(0, 30))
+        ).pack(pady=(0, 20))
 
-        ctk.CTkButton(
+        # What the last "Send TMS results to the clinic" did; packed only when there is one.
+        self._send_box = SendResultBox(
+            inner, open_log=self._open_log_folder, wraplength=520, on_visible=self._place_send_box,
+        )
+
+        self._restart_btn = ctk.CTkButton(
             inner,
             text="Create more graphs using the same data frame",
             width=380,
@@ -48,7 +55,8 @@ class FinishPanel(ctk.CTkFrame):
             fg_color=ACCENT_COLOR,
             hover_color=ACCENT_HOVER,
             command=self._on_restart,
-        ).pack(pady=(0, 12))
+        )
+        self._restart_btn.pack(pady=(0, 12))
 
         ctk.CTkButton(
             inner,
@@ -73,6 +81,23 @@ class FinishPanel(ctk.CTkFrame):
             hover_color=ACCENT_HOVER,
             command=self._on_back,
         ).pack(anchor="w")
+
+    def refresh(self):
+        """Repeat the last TMS results send (set by the Export page), or show nothing."""
+        result = self._controller.get_last_send_result()
+        if result is None:
+            self._send_box.clear()
+        else:
+            self._send_box.show(result)
+
+    def _place_send_box(self, visible: bool):
+        if visible:
+            self._send_box.pack(pady=(0, 20), fill="x", padx=20, before=self._restart_btn)
+        else:
+            self._send_box.pack_forget()
+
+    def _open_log_folder(self):
+        tms_support.open_folder(self._controller.tms_log_folder())
 
     def _close_app(self):
         self.winfo_toplevel().destroy()

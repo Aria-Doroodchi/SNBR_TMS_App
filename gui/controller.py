@@ -167,6 +167,8 @@ class AppController:
         self._dataframe: pd.DataFrame | None = None
         self._quick_start_message: str = ""
         self._last_exported_pdf: str = ""
+        # The newest TMS results send (tms_send.model.SendResult) for the Finish page; None = none yet.
+        self._last_send_result = None
         # Per-participant tests excluded from cohort averages and CSV export:
         # {participant_id: {test_key, ...}}. Loaded from saved defaults at
         # startup; mutated in-session by the exclusion panel and only
@@ -3564,6 +3566,116 @@ class AppController:
 
     def get_last_exported_pdf(self) -> str:
         return self._last_exported_pdf
+
+    # ── TMS results (tms_send) ────────────────────────────
+    # Thin wrappers so the panels reach the backend only through this class. ``tms_send`` is imported
+    # lazily (its exporter pulls in the analysis modules) and every call is made from a worker thread by
+    # the panels except the cheap ``tms_settings`` / last-result accessors.
+
+    def tms_settings(self):
+        """The saved TMS Results settings with defaults applied (``tms_send.model.TmsSettings``)."""
+        from tms_send import settings as tms_settings
+        return tms_settings.load()
+
+    def tms_set_send_enabled(self, enabled: bool) -> None:
+        """Remember the Export page tick as the default."""
+        from tms_send import settings as tms_settings
+        tms_settings.save_enabled(bool(enabled))
+
+    def tms_plan_for_export(self, settings):
+        """The "Will send: ..." plan for the Export page (reloads a CSV: call off the Tk thread)."""
+        from tms_send import sender
+        return sender.plan_for_export_page(settings, self.get_export_dataframe())
+
+    def tms_export_all_send(self, settings, progress=None):
+        """Export All's send step, from the in-memory export frame. Returns a ``SendResult`` (refusals
+        come back as a red one, never an exception), or None when there is no data frame to send."""
+        from tms_send import sender
+        df = self.get_export_dataframe()
+        if df is None and settings.configured:
+            return None
+        return sender.export_all_send(df, settings, progress)
+
+    def tms_send_now(self, settings, progress=None):
+        from tms_send import sender
+        return sender.send_now(settings, progress)
+
+    def tms_resend_visit(self, settings, participant_id: str, day, progress=None):
+        from tms_send import sender
+        return sender.resend_visit(settings, participant_id, day, progress)
+
+    def tms_delivery_status(self, settings):
+        from tms_send import status
+        return status.delivery_status(settings)
+
+    def tms_attention_line(self, settings):
+        """The Welcome page's one status line, or None when nothing needs attention."""
+        from tms_send import status
+        return status.attention_line(settings)
+
+    def tms_run_checks(self, settings):
+        """"Check setup" items (can be slow: call off the Tk thread)."""
+        from tms_send import checks
+        return checks.run_checks(settings)
+
+    def tms_validate_folders(self, archive_dir, outbox_dir, receipts_dir):
+        from tms_send import settings as tms_settings
+        return tms_settings.validate_folders(archive_dir, outbox_dir, receipts_dir)
+
+    def tms_save_folders(self, archive_dir, outbox_dir, receipts_dir, start_date=None,
+                         create_missing: bool = False):
+        """Validate, then save (nothing is saved when any item fails); returns the check items."""
+        from tms_send import settings as tms_settings
+        return tms_settings.save_folders(archive_dir, outbox_dir, receipts_dir, start_date=start_date,
+                                         create_missing=create_missing)
+
+    def tms_log_folder(self) -> Path:
+        from tms_send import sender
+        return sender.log_path().parent
+
+    def tms_support_report(self, settings, check_items=None) -> str:
+        """The text of "Copy support report" (see gui.tms_support)."""
+        import tms_send
+        from tms_send import sender, status
+        from tms_send._v2 import app_commit
+        from gui import tms_support
+
+        try:
+            status_text = tms_support.status_lines(status.delivery_status(settings))
+        except Exception:                                   # noqa: BLE001
+            status_text = []
+        log_file = sender.log_path()
+        return tms_support.build_support_report(
+            app_build=app_commit(), tms_send_version=tms_send.__version__, settings=settings,
+            status_text=status_text, checks=check_items, log_file=log_file,
+            log_lines=tms_support.tail_lines(log_file, 20),
+        )
+
+    def tms_newest_archive(self, csv_path: str) -> str | None:
+        """The File page's prefill. When *csv_path* is a file inside the TMS archive folder, the newest
+        full CSV of that folder (``sender.pick_archive``); None to leave the entry alone (a CSV from
+        elsewhere, an empty path, no full CSV, or any error). Loads CSVs: call off the Tk thread."""
+        try:
+            if not (csv_path or "").strip():
+                return None
+            from tms_send import sender
+            settings = self.tms_settings()
+            folder = settings.archive_dir
+            if folder is None:
+                return None
+            chosen = Path(csv_path).resolve()
+            if Path(folder).resolve() not in chosen.parents:
+                return None
+            picked = sender.pick_archive(Path(folder)).path
+            return str(picked) if picked is not None else None
+        except Exception:                                   # noqa: BLE001 (keep the saved name)
+            return None
+
+    def set_last_send_result(self, result) -> None:
+        self._last_send_result = result
+
+    def get_last_send_result(self):
+        return self._last_send_result
 
     def get_email_defaults(self) -> dict[str, str]:
         """Return all saved email defaults plus the password (from keyring).

@@ -1,5 +1,8 @@
 """First page of the TMS App — lets the user set import paths."""
 
+import threading
+import tkinter
+
 import customtkinter as ctk
 from tkinter import filedialog
 from pathlib import Path
@@ -63,11 +66,45 @@ class FilePanel(ctk.CTkFrame):
         self._set_dir_paths("csp", paths["csp_path"])
         self._set_dir_paths("cmap", paths.get("cmap_path", []))
         self._csv_var.set(paths["csv_path"])
+        self._start_archive_prefill(paths["csv_path"])
         for name in ("mem", "xlsx", "csp", "cmap"):
             self._recursive_vars[name].set(
                 bool(paths.get(f"{name}_recursive", False))
             )
             self._update_recursive_helper(name)
+
+    # ── Newest archive in the TMS archive folder ───────────
+
+    def _start_archive_prefill(self, saved_csv: str):
+        """When the saved archive CSV lives in the TMS archive folder, offer the newest full CSV there.
+
+        Looking means loading CSVs, so it runs off the Tk thread; a CSV picked from anywhere else is
+        never touched, and any error leaves the saved name as it was.
+        """
+        self._prefill_generation = getattr(self, "_prefill_generation", 0) + 1
+        generation = self._prefill_generation
+        if not (saved_csv or "").strip():
+            return
+        threading.Thread(
+            target=self._archive_prefill_worker, args=(generation, saved_csv), daemon=True,
+        ).start()
+
+    def _archive_prefill_worker(self, generation: int, saved_csv: str):
+        try:
+            newest = self._controller.tms_newest_archive(saved_csv)
+        except Exception:
+            newest = None
+        try:
+            self.after(0, self._apply_archive_prefill, generation, saved_csv, newest)
+        except (RuntimeError, tkinter.TclError):
+            pass
+
+    def _apply_archive_prefill(self, generation: int, saved_csv: str, newest):
+        """Fill the box unless the user (or a newer refresh) changed it while we looked."""
+        if generation != getattr(self, "_prefill_generation", 0):
+            return
+        if newest and self._csv_var.get() == saved_csv:
+            self._csv_var.set(newest)
 
     def _set_dir_paths(self, name: str, value):
         """Populate a field's folder rows from a list (or legacy single string)."""

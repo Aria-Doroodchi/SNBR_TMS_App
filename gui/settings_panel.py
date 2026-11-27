@@ -1,4 +1,4 @@
-"""Settings page — the Quick Start defaults (read-only) and the new-visit reports tab."""
+"""Settings page — the Quick Start defaults (read-only), the new-visit reports tab and TMS Results."""
 
 from __future__ import annotations
 
@@ -18,14 +18,16 @@ from gui.theme import (
 )
 from gui.new_visit_settings import NewVisitSettingsTab
 from gui.page_shell import resolve_footer
+from gui.tms_results_tab import TmsResultsTab
 from gui.widgets import add_summary_section
 
 
 class SettingsPanel(ctk.CTkFrame):
-    """Settings: a read-only Quick Start tab and the editable new-visit reports tab."""
+    """Settings: a read-only Quick Start tab, the editable new-visit reports tab and TMS Results."""
 
     TAB_QUICK_START = "Quick Start defaults"
     TAB_NEW_VISITS = "New-visit reports"
+    TAB_TMS_RESULTS = "TMS Results"
 
     def __init__(self, parent, controller, on_back, footer=None):
         super().__init__(parent, fg_color="transparent")
@@ -51,6 +53,7 @@ class SettingsPanel(ctk.CTkFrame):
         self._tabs.grid(row=1, column=0, sticky="nsew", padx=PAD_X, pady=(0, PAD_Y))
         quick = self._tabs.add(self.TAB_QUICK_START)
         new_visits = self._tabs.add(self.TAB_NEW_VISITS)
+        tms_results = self._tabs.add(self.TAB_TMS_RESULTS)
 
         quick.grid_columnconfigure(0, weight=1)
         quick.grid_rowconfigure(1, weight=1)  # scrollable area expands
@@ -75,6 +78,11 @@ class SettingsPanel(ctk.CTkFrame):
         new_visits.grid_rowconfigure(0, weight=1)
         self._new_visits = NewVisitSettingsTab(new_visits, self._controller)
         self._new_visits.grid(row=0, column=0, sticky="nsew")
+
+        tms_results.grid_columnconfigure(0, weight=1)
+        tms_results.grid_rowconfigure(0, weight=1)
+        self._tms_results = TmsResultsTab(tms_results, self._controller)
+        self._tms_results.grid(row=0, column=0, sticky="nsew")
 
         # Navigation (pinned; see gui.page_shell)
         nav = ctk.CTkFrame(self._footer, fg_color="transparent")
@@ -106,6 +114,7 @@ class SettingsPanel(ctk.CTkFrame):
     def refresh(self):
         """Rebuild both tabs from the current saved defaults."""
         self._new_visits.refresh()
+        self._tms_results.refresh()
         # Clear existing content
         for widget in self._scroll.winfo_children():
             widget.destroy()

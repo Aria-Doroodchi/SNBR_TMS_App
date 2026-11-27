@@ -229,6 +229,7 @@ class TMSApp(ctk.CTk):
                 on_custom=lambda: self._show_page("file_panel"),
                 on_redirect=lambda name: self._show_page(name),
                 on_new_visit_settings=self._show_new_visit_settings,
+                on_tms_results=self._show_tms_results_settings,
             ),
         )
 
@@ -391,6 +392,11 @@ class TMSApp(ctk.CTk):
         """Open Settings on the new-visit reports tab (from the Welcome page)."""
         self._show_page("settings")
         self._pages["settings"].select_tab(SettingsPanel.TAB_NEW_VISITS, message)
+
+    def _show_tms_results_settings(self):
+        """Open Settings on the TMS Results tab (from the Welcome page's status line)."""
+        self._show_page("settings")
+        self._pages["settings"].select_tab(SettingsPanel.TAB_TMS_RESULTS)
 
     def _return_from_settings(self):
         """Navigate back to whichever page the user was on before Settings."""
