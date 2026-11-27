@@ -1,4 +1,4 @@
-"""Settings page — the Quick Start defaults (read-only), the new-visit reports tab and TMS Results."""
+"""Settings page — the Quick Start defaults (read-only), the new-visit reports tab, TMS Results and Folders."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from gui.theme import (
     SUBTITLE_COLOR,
     PAD_X, PAD_Y, SECTION_PAD_Y, BUTTON_HEIGHT, CORNER_RADIUS,
 )
+from gui.folders_panel import FoldersTab
 from gui.new_visit_settings import NewVisitSettingsTab
 from gui.page_shell import resolve_footer
 from gui.tms_results_tab import TmsResultsTab
@@ -23,11 +24,12 @@ from gui.widgets import add_summary_section
 
 
 class SettingsPanel(ctk.CTkFrame):
-    """Settings: a read-only Quick Start tab, the editable new-visit reports tab and TMS Results."""
+    """Settings: a read-only Quick Start tab, the editable new-visit reports tab, TMS Results and Folders."""
 
     TAB_QUICK_START = "Quick Start defaults"
     TAB_NEW_VISITS = "New-visit reports"
     TAB_TMS_RESULTS = "TMS Results"
+    TAB_FOLDERS = "Folders"
 
     def __init__(self, parent, controller, on_back, footer=None):
         super().__init__(parent, fg_color="transparent")
@@ -54,6 +56,7 @@ class SettingsPanel(ctk.CTkFrame):
         quick = self._tabs.add(self.TAB_QUICK_START)
         new_visits = self._tabs.add(self.TAB_NEW_VISITS)
         tms_results = self._tabs.add(self.TAB_TMS_RESULTS)
+        folders = self._tabs.add(self.TAB_FOLDERS)
 
         quick.grid_columnconfigure(0, weight=1)
         quick.grid_rowconfigure(1, weight=1)  # scrollable area expands
@@ -61,7 +64,8 @@ class SettingsPanel(ctk.CTkFrame):
             quick,
             text=(
                 "These are the current default settings for Quick Start.\n"
-                "To change them, run a Custom Workflow and save new defaults."
+                "Change the folders on the Folders tab; for the other defaults, run a "
+                "Custom Workflow and save new defaults."
             ),
             font=FONT_SUBTITLE,
             text_color=SUBTITLE_COLOR,
@@ -83,6 +87,11 @@ class SettingsPanel(ctk.CTkFrame):
         tms_results.grid_rowconfigure(0, weight=1)
         self._tms_results = TmsResultsTab(tms_results, self._controller)
         self._tms_results.grid(row=0, column=0, sticky="nsew")
+
+        folders.grid_columnconfigure(0, weight=1)
+        folders.grid_rowconfigure(0, weight=1)
+        self._folders = FoldersTab(folders, self._controller, on_changed=self._folder_changed)
+        self._folders.grid(row=0, column=0, sticky="nsew")
 
         # Navigation (pinned; see gui.page_shell)
         nav = ctk.CTkFrame(self._footer, fg_color="transparent")
@@ -115,6 +124,17 @@ class SettingsPanel(ctk.CTkFrame):
         """Rebuild both tabs from the current saved defaults."""
         self._new_visits.refresh()
         self._tms_results.refresh()
+        self._folders.refresh()
+        self._refresh_summary()
+
+    def _folder_changed(self, slug: str):
+        """A folder was saved or cleared on the Folders tab: the other tabs follow."""
+        if slug.startswith("handoff_"):
+            self._new_visits.reload_folders()
+        self._refresh_summary()
+
+    def _refresh_summary(self):
+        """Rebuild the read-only Quick Start summary from the saved defaults."""
         # Clear existing content
         for widget in self._scroll.winfo_children():
             widget.destroy()

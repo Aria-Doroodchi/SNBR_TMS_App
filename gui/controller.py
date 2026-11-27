@@ -3450,6 +3450,79 @@ class AppController:
             Path(__file__).resolve().parent.parent / "back_up_sync" / "sync_log.txt"
         )
 
+    # ── Settings > Folders ────────────────────────────────
+
+    # The Folders tab edits the same saved defaults the workflow pages save, so the fields the pages read
+    # from this controller's memory (import folders, archive CSV, export folders) are updated here too;
+    # the rest (REDCap, hand-off, backup pairs) the pages re-read from the saved file whenever they show.
+
+    def folder_fields(self):
+        """Every saved folder, as ``core.folder_settings.FolderField`` rows (see ``fields_by_step``)."""
+        from core import folder_settings
+        return folder_settings.FIELDS
+
+    def folder_steps(self):
+        from core import folder_settings
+        return folder_settings.fields_by_step()
+
+    def folder_values(self) -> dict:
+        """``{slug: (saved value, scan-subfolders flag)}`` for every folder, read from the saved file."""
+        from core import folder_settings
+        saved = load_defaults()
+        return {
+            f.slug: (folder_settings.read_value(f, saved), folder_settings.read_recursive(f, saved))
+            for f in folder_settings.FIELDS
+        }
+
+    def folder_check(self, slug: str, item):
+        """The status of one row of a folder field. May be slow (network drive): call off the Tk thread."""
+        from core import folder_settings
+        return folder_settings.check_item(folder_settings.field(slug), item)
+
+    def folder_problems(self, slug: str, value) -> list[str]:
+        """Why *value* cannot be saved for this folder (empty = it can). Off the Tk thread, like the check."""
+        from core import folder_settings
+        return folder_settings.problems(folder_settings.field(slug), value)
+
+    def folder_save(self, slug: str, value, recursive: bool = False) -> None:
+        """Save one folder field (an empty value clears it) and bring this session's copy in line.
+
+        Does not check the value; call ``folder_problems`` first. A saved folder turns the Quick Start step
+        that uses it back on, as saving it from the page does.
+        """
+        from core import folder_settings
+        f = folder_settings.field(slug)
+        value = folder_settings.normalise(f, value)
+        folder_settings.save_value(f, value, recursive)
+        self._sync_folder_memory(f, value, bool(recursive) and bool(value))
+        if value and f.quick_start_step and self.is_step_skipped(f.quick_start_step):
+            self.set_step_skipped(f.quick_start_step, False)
+
+    def folder_clear(self, slug: str) -> None:
+        """Forget one saved folder."""
+        from core import folder_settings
+        f = folder_settings.field(slug)
+        folder_settings.clear_value(f)
+        self._sync_folder_memory(f, [] if f.kind in ("dirs", "pairs") else "", False)
+
+    def _sync_folder_memory(self, f, value, recursive: bool) -> None:
+        if f.slug == "mem":
+            self._mem_paths, self._mem_recursive = _as_path_list(value), recursive
+        elif f.slug == "csp":
+            self._csp_paths, self._csp_recursive = _as_path_list(value), recursive
+        elif f.slug == "cmap":
+            self._cmap_paths, self._cmap_recursive = _as_path_list(value), recursive
+        elif f.slug == "xlsx":
+            self._xlsx_paths, self._xlsx_recursive = _as_path_list(value), recursive
+            self._xlsx_index = None
+            self._xlsx_index_key = None
+        elif f.slug == "csv":
+            self._csv_path = value
+        elif f.slug == "export_csv":
+            self._default_export_csv = value
+        elif f.slug == "export_pdf":
+            self._default_export_pdf = value
+
     # ── REDCap Export ─────────────────────────────────────
 
     def get_redcap_defaults(self) -> dict[str, str]:

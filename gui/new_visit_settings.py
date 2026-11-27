@@ -217,6 +217,13 @@ class NewVisitSettingsTab(ctk.CTkFrame):
             self._set_menu(menu, settings.get(menu, []))
         self._render_list()
 
+    def reload_folders(self):
+        """Show the three saved folders again (they were changed on the Folders tab); graph ticks stay."""
+        settings = self._controller.get_handoff_settings()
+        for key, var in self._path_vars.items():
+            var.set(settings.get(key, ""))
+        self._render_list()
+
     def show_message(self, text: str, error: bool = False, warn: bool = False):
         color = ERROR_COLOR if error else (_WARN_COLOR if warn else SUCCESS_COLOR)
         self._message.configure(text=text, text_color=color)
