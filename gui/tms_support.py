@@ -28,6 +28,16 @@ STATUS_FAILED = "Could not be sent after several tries: {labels}"
 AGE_LESS_THAN_AN_HOUR = "less than an hour"
 AGE_HOURS = "{n} {unit}"
 
+# ----------------------------------------------------------------------------- strings (sending from the pages)
+
+MSG_NO_DATA = "There is no data to send."
+TODO_NO_DATA = "Go back and load the data first, then export again."
+NOTE_SEND_OFF = "Not sent (turned off on the Export page)."
+PROGRESS_SENDING = "Sending TMS results to the clinic…"
+SUMMARY_SECTION = "TMS results"
+SUMMARY_VISITS = "Visits: {labels}"
+SUMMARY_WHAT_TO_DO = "What to do: {text}"
+
 # ----------------------------------------------------------------------------- strings (support report)
 
 SUPPORT_HEADING = "SNBR TMS App: TMS results support report"
@@ -182,3 +192,35 @@ def build_support_report(*, app_build: str, tms_send_version: str, settings, sta
     log_lines = list(log_lines)
     lines += [f"  {line}" for line in log_lines] if log_lines else [f"  {SUPPORT_NO_LOG}"]
     return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------------------- results made by the GUI itself
+
+
+def no_data_result():
+    """Red result for "there is no data frame to send"."""
+    from tms_send.model import LEVEL_ERROR, SendResult
+
+    return SendResult(level=LEVEL_ERROR, headline=MSG_NO_DATA, what_to_do=TODO_NO_DATA)
+
+
+def crash_result():
+    """Red result for an unexpected error around a send (the traceback goes to the log only)."""
+    from tms_send import sender
+    from tms_send.model import LEVEL_ERROR, SendResult
+
+    sender.log.exception("A send from the GUI failed")
+    return SendResult(level=LEVEL_ERROR, headline=sender.MSG_UNEXPECTED, what_to_do=sender.TODO_SUPPORT)
+
+
+def summary_lines(result, note: str = ""):
+    """Quick Start summary pop-up: (level, [lines]) for a send result, or ("info", [note]) when nothing was
+    attempted, or None when there is nothing to say."""
+    if result is None:
+        return ("info", [note]) if note else None
+    lines = [result.headline]
+    if result.sent:
+        lines.append(SUMMARY_VISITS.format(labels=", ".join(s.visit.label for s in result.sent)))
+    if result.what_to_do:
+        lines.append(SUMMARY_WHAT_TO_DO.format(text=result.what_to_do))
+    return (result.level, lines)

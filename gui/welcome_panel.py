@@ -9,12 +9,13 @@ from pathlib import Path
 
 import customtkinter as ctk
 from gui.theme import (
-    FONT_TITLE, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
+    FONT_TITLE, FONT_HEADING, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, SUCCESS_COLOR, DISABLED_FG, SUBTITLE_COLOR,
     PAD_X, PAD_Y, BUTTON_HEIGHT, CORNER_RADIUS,
 )
 from gui.page_shell import resolve_footer
 from gui.widgets import add_summary_section
+from gui import tms_support
 
 # Shown on the Welcome page only when ``tms_send.status.attention_line`` has something to say (the text
 # itself comes from tms_send: "TMS results: not set up, ..." / "TMS results: 2 visits waiting ...").
@@ -492,6 +493,9 @@ class WelcomePanel(ctk.CTkFrame):
             sync_lines.append("No sync pairs configured.")
         row = add_summary_section(scroll, row, "Backup & Sync", sync_lines)
 
+        # TMS results: what the send after the exports did (green / amber / red).
+        row = self._add_tms_summary(scroll, row, s)
+
         # Steps the user turned off. Listed so a missing output reads as a
         # setting rather than as a failure.
         if s.get("skipped_steps"):
@@ -511,6 +515,26 @@ class WelcomePanel(ctk.CTkFrame):
             hover_color=ACCENT_HOVER,
             command=lambda: self._close_summary(popup),
         ).grid(row=2, column=0, pady=(0, PAD_Y))
+
+    @staticmethod
+    def _add_tms_summary(scroll, row: int, s: dict) -> int:
+        """One coloured section for the TMS results send; nothing when there was no send step."""
+        shown = tms_support.summary_lines(s.get("tms_send"), s.get("tms_send_note", ""))
+        if shown is None:
+            return row
+        level, lines = shown
+        color = {"ok": SUCCESS_COLOR, "error": ERROR_COLOR}.get(level, TMS_ATTENTION_AMBER)
+        ctk.CTkLabel(
+            scroll, text=tms_support.SUMMARY_SECTION, font=FONT_HEADING, anchor="w",
+        ).grid(row=row, column=0, sticky="w", pady=(PAD_Y, 2))
+        row += 1
+        for index, line in enumerate(lines):
+            ctk.CTkLabel(
+                scroll, text=line, font=FONT_SMALL, anchor="w", wraplength=480, justify="left",
+                text_color=color if index == 0 else None,
+            ).grid(row=row, column=0, sticky="w", padx=(12, 0), pady=1)
+            row += 1
+        return row
 
     def _close_summary(self, popup):
         popup.destroy()

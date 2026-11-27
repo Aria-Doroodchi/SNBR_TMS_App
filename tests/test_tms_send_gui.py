@@ -995,3 +995,226 @@ def test_a_stale_prefill_answer_is_ignored(file_panel):
     file_panel._apply_archive_prefill(file_panel._prefill_generation - 1, "saved.csv", "newest.csv")
 
     assert file_panel._csv_var.get() == "saved.csv"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Quick Start: the send after the exports, and the newest-archive data source
+# ──────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def quick_export(controller, tmp_path, monkeypatch):
+    """Phase 6 of Quick Start with CSV + PDF going to tmp_path and no real data."""
+    df = pd.DataFrame({"Study": ["SNBR"], "ID": [195]})
+    monkeypatch.setattr(controller, "get_export_dataframe", lambda: df)
+    monkeypatch.setattr(controller, "get_report_figures", lambda: [object()])
+    monkeypatch.setattr(controller, "get_skipped_steps", lambda: set())
+    paths = {"csv": tmp_path / "qs" / "df_qs.csv", "pdf": tmp_path / "qs" / "report_qs.pdf"}
+    monkeypatch.setattr(controller, "resolve_export_path", lambda kind, folder: str(paths[kind]))
+
+    import reports.pdf_renderer as pdf_renderer
+    monkeypatch.setattr(pdf_renderer, "render_figures_to_pdf",
+                        lambda figures, path: Path(path).write_bytes(b"%PDF-1.4 test"))
+    controller.paths = paths
+    return controller
+
+
+def test_quick_start_sends_after_the_exports_and_remembers_the_result(quick_export, configured,
+                                                                       monkeypatch):
+    messages = []
+
+    def fake_send(settings, progress=None):
+        progress("Building slides for SNBR-195 (1 of 1)…", 0, 1)
+        return _ok_result()
+
+    monkeypatch.setattr(quick_export, "tms_export_all_send", fake_send)
+
+    summary = quick_export.run_default_phases(6, 7, status_callback=messages.append)
+
+    assert quick_export.paths["csv"].is_file() and quick_export.paths["pdf"].is_file()
+    assert summary["tms_send"].level == LEVEL_OK
+    assert summary["tms_send_note"] == ""
+    assert quick_export.get_last_send_result() is summary["tms_send"], "the Finish page repeats it"
+    assert "Building slides for SNBR-195 (1 of 1)…" in messages
+
+
+def test_a_quick_start_send_that_raises_leaves_the_exports_untouched(quick_export, configured,
+                                                                      monkeypatch):
+    def boom(settings, progress=None):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(quick_export, "tms_export_all_send", boom)
+
+    summary = quick_export.run_default_phases(6, 7)
+
+    assert summary["csv_export"] == str(quick_export.paths["csv"])
+    assert summary["pdf_export"] == str(quick_export.paths["pdf"])
+    assert summary["tms_send"].level == LEVEL_ERROR
+    assert summary["tms_send"].headline == sender.MSG_UNEXPECTED
+    assert quick_export.get_last_send_result().level == LEVEL_ERROR
+
+
+def test_the_quick_start_send_still_runs_when_the_csv_failed(quick_export, configured, monkeypatch):
+    monkeypatch.setattr(quick_export, "resolve_export_path",
+                        lambda kind, folder: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(quick_export, "tms_export_all_send", lambda s, progress=None: _ok_result())
+
+    with pytest.raises(OSError, match="disk full"):
+        quick_export.run_default_phases(6, 7)
+
+    assert quick_export.get_last_send_result().level == LEVEL_OK, "the clinic still gets the visit"
+
+
+def test_quick_start_not_set_up_gives_the_not_set_up_result_without_trying(quick_export, monkeypatch):
+    monkeypatch.setattr(sender, "save_archive",
+                        lambda *a, **k: pytest.fail("must not write an archive when not set up"))
+
+    summary = quick_export.run_default_phases(6, 7)
+
+    assert summary["tms_send"].level == LEVEL_ERROR
+    assert summary["tms_send"].headline == sender.MSG_NOT_SET_UP
+    assert summary["tms_send"].what_to_do == sender.TODO_NOT_SET_UP
+    assert quick_export.paths["csv"].is_file(), "the exports are not affected"
+
+
+def test_quick_start_respects_the_remembered_untick(quick_export, configured, monkeypatch):
+    tms_settings.save_enabled(False)
+    monkeypatch.setattr(quick_export, "tms_export_all_send",
+                        lambda s, progress=None: pytest.fail("the send was turned off"))
+
+    summary = quick_export.run_default_phases(6, 7)
+
+    assert summary["tms_send"] is None
+    assert summary["tms_send_note"] == "Not sent (turned off on the Export page)."
+    assert quick_export.get_last_send_result() is None
+
+
+def test_quick_start_with_no_data_frame_says_so(quick_export, configured, monkeypatch):
+    monkeypatch.setattr(quick_export, "get_export_dataframe", lambda: None)
+    monkeypatch.setattr(quick_export, "resolve_export_path", lambda kind, folder: "")
+
+    summary = quick_export.run_default_phases(6, 7)
+
+    assert summary["tms_send"].headline == tms_support.MSG_NO_DATA
+
+
+def test_the_summary_popup_section_is_coloured_by_level_and_carries_what_to_do(tk_root):
+    from gui.welcome_panel import WelcomePanel
+
+    frame = ctk.CTkFrame(tk_root)
+    try:
+        red = SendResult(level=LEVEL_ERROR, headline="Bad.", what_to_do="Fix it.")
+        row = WelcomePanel._add_tms_summary(frame, 0, {"tms_send": red})
+        assert row == 3
+        assert _labels(frame) == ["TMS results", "Bad.", "What to do: Fix it."]
+
+        for child in frame.winfo_children():
+            child.destroy()
+        green = _ok_result()
+        WelcomePanel._add_tms_summary(frame, 0, {"tms_send": green})
+        assert _labels(frame) == [
+            "TMS results", "Sent 1 visit. They reach the fellow app in about 15 minutes.",
+            "Visits: SNBR-195 (27 Nov 2026)"]
+
+        for child in frame.winfo_children():
+            child.destroy()
+        WelcomePanel._add_tms_summary(frame, 0, {"tms_send": None, "tms_send_note": tms_support.NOTE_SEND_OFF})
+        assert _labels(frame) == ["TMS results", "Not sent (turned off on the Export page)."]
+
+        for child in frame.winfo_children():
+            child.destroy()
+        assert WelcomePanel._add_tms_summary(frame, 5, {}) == 5 and _labels(frame) == []
+    finally:
+        frame.destroy()
+
+
+@pytest.fixture
+def quick_load(controller, configured, tmp_path):
+    """Saved defaults for phase 1: a MEM folder and an archive CSV inside the TMS archive folder."""
+    from core.user_settings import KEY_CSV_FILE, KEY_MEM_DIR, save_defaults
+
+    mem = tmp_path / "mem"
+    mem.mkdir()
+    old = _csv(configured["archive"], "df_20261101000000.csv")
+    new = _csv(configured["archive"], "df_20261127000000.csv")
+    save_defaults(**{KEY_MEM_DIR: str(mem), KEY_CSV_FILE: str(old)})
+    return old, new
+
+
+def test_quick_start_loads_the_newest_full_archive_instead_of_the_saved_name(controller, quick_load,
+                                                                              monkeypatch):
+    old, new = quick_load
+    monkeypatch.setattr(sender, "pick_archive", lambda folder: sender.ArchiveChoice(path=new))
+
+    summary = controller.run_default_phases(1, 2)
+
+    assert controller.get_paths()["csv_path"] == str(new)
+    assert summary["csv_file"] == str(new)
+
+
+def test_quick_start_keeps_a_csv_from_elsewhere(controller, configured, tmp_path, monkeypatch):
+    from core.user_settings import KEY_CSV_FILE, KEY_MEM_DIR, save_defaults
+
+    mem = tmp_path / "mem"
+    mem.mkdir()
+    elsewhere = _csv(tmp_path, "my_own.csv")
+    save_defaults(**{KEY_MEM_DIR: str(mem), KEY_CSV_FILE: str(elsewhere)})
+    monkeypatch.setattr(sender, "pick_archive",
+                        lambda folder: pytest.fail("the saved file is not in the archive folder"))
+
+    summary = controller.run_default_phases(1, 2)
+
+    assert controller.get_paths()["csv_path"] == str(elsewhere)
+    assert summary["csv_file"] == str(elsewhere)
+
+
+def test_quick_start_falls_back_to_the_saved_file_when_looking_fails(controller, quick_load, monkeypatch):
+    old, _new = quick_load
+
+    def boom(folder):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(sender, "pick_archive", boom)
+
+    summary = controller.run_default_phases(1, 2)
+
+    assert controller.get_paths()["csv_path"] == str(old)
+    assert summary["csv_file"] == str(old)
+
+
+def test_quick_start_with_no_full_archive_keeps_the_saved_file(controller, quick_load, monkeypatch):
+    old, _new = quick_load
+    monkeypatch.setattr(sender, "pick_archive", lambda folder: sender.ArchiveChoice(reason="none"))
+
+    controller.run_default_phases(1, 2)
+
+    assert controller.get_paths()["csv_path"] == str(old)
+
+
+def test_the_welcome_quick_start_worker_runs_the_load_off_the_tk_thread(tk_root, controller, quick_load,
+                                                                         monkeypatch):
+    import threading
+    from gui.welcome_panel import WelcomePanel
+
+    _old, new = quick_load
+    seen = {}
+
+    def pick(folder):
+        seen["thread"] = threading.current_thread()
+        return sender.ArchiveChoice(path=new)
+
+    monkeypatch.setattr(sender, "pick_archive", pick)
+    panel = WelcomePanel(tk_root, controller, on_done=lambda: None, on_custom=lambda: None,
+                         on_redirect=lambda name: None)
+    try:
+        monkeypatch.setattr(controller, "run_default_phases",
+                            lambda **kw: controller.__class__.run_default_phases(
+                                controller, from_index=1, to_index=2))
+        done = []
+        monkeypatch.setattr(panel, "_on_quick_start_done", lambda summary: done.append(summary))
+        monkeypatch.setattr(panel, "_on_error", lambda msg: done.append(msg))
+        threading.Thread(target=panel._quick_start_worker, daemon=True).start()
+        assert run_mainloop_until(tk_root, lambda: bool(done))
+        assert seen["thread"] is not threading.main_thread()
+        assert done[0]["csv_file"] == str(new)
+    finally:
+        panel.destroy()

@@ -3671,6 +3671,38 @@ class AppController:
         except Exception:                                   # noqa: BLE001 (keep the saved name)
             return None
 
+    def _quick_start_send(self, summary: dict, status=None) -> None:
+        """Quick Start's send step: the Export row's send, honouring the remembered tick.
+
+        Fills ``summary["tms_send"]`` (a ``SendResult``, or None) and ``summary["tms_send_note"]`` (a
+        short text when nothing was attempted), and stores the result for the Finish page. Never raises:
+        a crash becomes a red result and cannot touch the CSV/PDF outcome.
+        """
+        from gui import tms_support
+
+        summary["tms_send"] = None
+        summary["tms_send_note"] = ""
+        self.set_last_send_result(None)
+        try:
+            settings = self.tms_settings()
+            if not settings.enabled:
+                summary["tms_send_note"] = tms_support.NOTE_SEND_OFF
+                return
+            if status:
+                status(tms_support.PROGRESS_SENDING)
+
+            def progress(text, _done=0, _total=0):
+                if status:
+                    status(text)
+
+            result = self.tms_export_all_send(settings, progress)
+            if result is None:
+                result = tms_support.no_data_result()
+        except Exception:
+            result = tms_support.crash_result()
+        summary["tms_send"] = result
+        self.set_last_send_result(result)
+
     def set_last_send_result(self, result) -> None:
         self._last_send_result = result
 
@@ -4007,12 +4039,16 @@ class AppController:
         # Phase 1 — file_panel: set paths
         if from_index <= 1 < to_index:
             _status("Loading data...")
+            # A saved archive CSV inside the TMS archive folder is replaced by the newest full one
+            # there (the File page's rule; this runs on Quick Start's worker thread, not Tk's).
+            saved_csv = saved.get(KEY_CSV_FILE, "")
+            quick_start_csv = self.tms_newest_archive(saved_csv) or saved_csv
             self.set_paths(
                 mem_path=saved.get(KEY_MEM_DIR, ""),
                 csp_path=saved.get(KEY_CSP_DIR, ""),
                 cmap_path=saved.get(KEY_CMAP_DIR, ""),
                 xlsx_path=saved.get(KEY_XLSX_DIR, ""),
-                csv_path=saved.get(KEY_CSV_FILE, ""),
+                csv_path=quick_start_csv,
                 mem_recursive=bool(saved.get(KEY_MEM_RECURSIVE, False)),
                 csp_recursive=bool(saved.get(KEY_CSP_RECURSIVE, False)),
                 cmap_recursive=bool(saved.get(KEY_CMAP_RECURSIVE, False)),
@@ -4035,7 +4071,7 @@ class AppController:
             summary["xlsx_dir"] = "; ".join(
                 _as_path_list(saved.get(KEY_XLSX_DIR, ""))
             )
-            summary["csv_file"] = saved.get(KEY_CSV_FILE, "")
+            summary["csv_file"] = quick_start_csv
 
         # Phase 2 — data_mode: build the frame the way the user saved
         if from_index <= 2 < to_index:
@@ -4165,30 +4201,41 @@ class AppController:
             # resolve_export_path falls back to an auto-generated name, so
             # Quick Start still produces both files for a user who has never
             # saved an export default.
-            export_paths = self.get_default_export_paths()
-            skipped = self.get_skipped_steps()
-            csv_path = "" if STEP_EXPORT_CSV in skipped else self.resolve_export_path(
-                "csv", export_paths.get("csv", ""),
-            )
-            pdf_path = "" if STEP_EXPORT_PDF in skipped else self.resolve_export_path(
-                "pdf", export_paths.get("pdf", ""),
-            )
+            # The send below is independent of the CSV and PDF: a failure on either side never
+            # marks the other as failed, and the send still runs when CSV/PDF failed (the export
+            # error is raised after it, as before).
+            export_error = None
+            try:
+                export_paths = self.get_default_export_paths()
+                skipped = self.get_skipped_steps()
+                csv_path = "" if STEP_EXPORT_CSV in skipped else self.resolve_export_path(
+                    "csv", export_paths.get("csv", ""),
+                )
+                pdf_path = "" if STEP_EXPORT_PDF in skipped else self.resolve_export_path(
+                    "pdf", export_paths.get("pdf", ""),
+                )
 
-            if csv_path:
-                _status("Exporting CSV...")
-                out = Path(csv_path)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                self.get_export_dataframe().to_csv(out, index=False)
+                if csv_path:
+                    _status("Exporting CSV...")
+                    out = Path(csv_path)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    self.get_export_dataframe().to_csv(out, index=False)
 
-            if pdf_path:
-                _status("Exporting PDF...")
-                from reports.pdf_renderer import render_figures_to_pdf
-                figs = self.get_report_figures()
-                render_figures_to_pdf(figs, pdf_path)
-                self.set_last_exported_pdf(pdf_path)
+                if pdf_path:
+                    _status("Exporting PDF...")
+                    from reports.pdf_renderer import render_figures_to_pdf
+                    figs = self.get_report_figures()
+                    render_figures_to_pdf(figs, pdf_path)
+                    self.set_last_exported_pdf(pdf_path)
 
-            summary["csv_export"] = csv_path
-            summary["pdf_export"] = pdf_path
+                summary["csv_export"] = csv_path
+                summary["pdf_export"] = pdf_path
+            except Exception as exc:
+                export_error = exc
+
+            self._quick_start_send(summary, _status)
+            if export_error is not None:
+                raise export_error
 
         # Phase 7 — email (opt-in, auto-send only with full saved defaults)
         if from_index <= 7 < to_index and self.is_step_skipped(STEP_EMAIL):

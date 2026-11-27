@@ -40,9 +40,9 @@ TMS_NOT_SET_UP_NOTE = f"{tms_sender.MSG_NOT_SET_UP} {tms_sender.TODO_NOT_SET_UP}
 TMS_PLAN_CHECKING = "Checking what will be sent…"
 TMS_PLAN_PROBLEM = "{problem} {what_to_do}"
 TMS_PLAN_FAILED = "Could not work out what will be sent."
-TMS_NO_DATA = "There is no data to send."
-TMS_NO_DATA_TODO = "Go back and load the data first, then export again."
-TMS_PROGRESS_STARTING = "Sending TMS results to the clinic…"
+TMS_NO_DATA = tms_support.MSG_NO_DATA
+TMS_NO_DATA_TODO = tms_support.TODO_NO_DATA
+TMS_PROGRESS_STARTING = tms_support.PROGRESS_SENDING
 
 
 class ExportPanel(ctk.CTkFrame):
