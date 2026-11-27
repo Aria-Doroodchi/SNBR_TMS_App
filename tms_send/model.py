@@ -83,6 +83,7 @@ class SendPlan:
     problem: str = ""            # non-empty: nothing can be sent; one plain sentence for the tech
     what_to_do: str = ""         # with ``problem``: the fix, in plain words
     df: object = field(default=None, repr=False)   # the loaded archive frame (pandas), for ``send``
+    unreadable: int = 0          # visits that could not be read (skipped; the send result says how many)
 
     @property
     def nothing_to_send(self) -> bool:
@@ -169,6 +170,8 @@ class DeliveryStatus:
     waiting: List[WaitingBundle] = field(default_factory=list)   # in the outbox, no receipt yet
     delivered_7d: int = 0                                        # receipts in the last 7 days
     failed: List[str] = field(default_factory=list)              # labels that hit MAX_ATTEMPTS
+    expired: List[str] = field(default_factory=list)             # labels never delivered: their bundle
+    #                                                              was removed after RETENTION_DAYS
 
     @property
     def oldest_waiting_days(self) -> float:
