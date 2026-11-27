@@ -37,3 +37,4 @@ icons/**/._*
 Thumbs.db
 *.swp
 *~
+BUILD_COMMIT.txt

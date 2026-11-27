@@ -32,6 +32,11 @@ class FilePanel(ctk.CTkFrame):
         self._on_back = on_back
 
         self._csv_var = ctk.StringVar()
+        # The newest-archive prefill (see _start_archive_prefill): once per page, and never over a CSV the
+        # tech chose or typed. ``_setting_csv`` marks the page's own writes so they do not count as typing.
+        self._prefill_started = False
+        self._csv_touched = False
+        self._setting_csv = False
         self._error_var = ctk.StringVar()
 
         self._save_mem = ctk.BooleanVar(value=False)
@@ -56,6 +61,7 @@ class FilePanel(ctk.CTkFrame):
         self._recursive_helpers: dict[str, ctk.CTkLabel] = {}
 
         self._build_ui()
+        self._csv_var.trace_add("write", self._on_csv_written)
         self._load_defaults()
 
     def _load_defaults(self):
@@ -65,21 +71,37 @@ class FilePanel(ctk.CTkFrame):
         self._set_dir_paths("xlsx", paths.get("xlsx_path", []))
         self._set_dir_paths("csp", paths["csp_path"])
         self._set_dir_paths("cmap", paths.get("cmap_path", []))
-        self._csv_var.set(paths["csv_path"])
-        self._start_archive_prefill(paths["csv_path"])
+        self._set_csv(paths["csv_path"])
+        if not self._prefill_started:
+            self._prefill_started = True      # first load of the page only: a later visit keeps what is there
+            self._start_archive_prefill(paths["csv_path"])
         for name in ("mem", "xlsx", "csp", "cmap"):
             self._recursive_vars[name].set(
                 bool(paths.get(f"{name}_recursive", False))
             )
             self._update_recursive_helper(name)
 
+    def _set_csv(self, value: str):
+        """Write the CSV box on the page's own behalf (not the tech's)."""
+        self._setting_csv = True
+        try:
+            self._csv_var.set(value)
+        finally:
+            self._setting_csv = False
+
+    def _on_csv_written(self, *_args):
+        if not self._setting_csv:
+            self._csv_touched = True          # typed, pasted or chosen with Browse
+
     # ── Newest archive in the TMS archive folder ───────────
 
     def _start_archive_prefill(self, saved_csv: str):
-        """When the saved archive CSV lives in the TMS archive folder, offer the newest full CSV there.
+        """When the saved archive CSV lives directly in the TMS archive folder (and TMS results are set up),
+        offer the newest full CSV there. Done once, the first time the page loads.
 
-        Looking means loading CSVs, so it runs off the Tk thread; a CSV picked from anywhere else is
-        never touched, and any error leaves the saved name as it was.
+        Looking means loading CSVs, so it runs off the Tk thread; a CSV picked from anywhere else (or from a
+        subfolder of the archive folder) is never touched, nor one the tech chose or typed meanwhile, and
+        any error leaves the saved name as it was.
         """
         self._prefill_generation = getattr(self, "_prefill_generation", 0) + 1
         generation = self._prefill_generation
@@ -103,8 +125,8 @@ class FilePanel(ctk.CTkFrame):
         """Fill the box unless the user (or a newer refresh) changed it while we looked."""
         if generation != getattr(self, "_prefill_generation", 0):
             return
-        if newest and self._csv_var.get() == saved_csv:
-            self._csv_var.set(newest)
+        if newest and not self._csv_touched and self._csv_var.get() == saved_csv:
+            self._set_csv(newest)
 
     def _set_dir_paths(self, name: str, value):
         """Populate a field's folder rows from a list (or legacy single string)."""

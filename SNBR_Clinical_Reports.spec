@@ -101,5 +101,7 @@ exe = EXE(
     # in the same dist/ and must be distinguishable in Explorer and the
     # taskbar. Taken from ensure_icon() above rather than written out here, so
     # the path cannot drift from the file the build actually prepared.
+    # Properties > Details: company, copyright, version (scripts/version_info/clinical.txt).
+    version=os.path.join(_project_root, 'scripts', 'version_info', 'clinical.txt'),
     icon=str(CLINICAL_ICON),
 )

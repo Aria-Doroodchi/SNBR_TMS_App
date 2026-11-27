@@ -13,7 +13,10 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
+import re
 from typing import Iterable, List, Optional
+
+from tms_send import RETENTION_DAYS            # tms_send/__init__ is light: constants only, no analysis imports
 
 # ----------------------------------------------------------------------------- strings (status lines)
 
@@ -25,6 +28,9 @@ STATUS_NONE_WAITING = "Waiting for delivery: nothing"
 STATUS_WAITING = "Waiting for delivery: {count} {visits}, the oldest for {age}"
 STATUS_DELIVERED = "Delivered in the last 7 days: {count}"
 STATUS_FAILED = "Could not be sent after several tries: {labels}"
+STATUS_EXPIRED = (
+    "Never delivered (removed after {days} days): {labels}. Use Resend a visit…"
+)
 AGE_LESS_THAN_AN_HOUR = "less than an hour"
 AGE_HOURS = "{n} {unit}"
 
@@ -37,6 +43,15 @@ PROGRESS_SENDING = "Sending TMS results to the clinic…"
 SUMMARY_SECTION = "TMS results"
 SUMMARY_VISITS = "Visits: {labels}"
 SUMMARY_WHAT_TO_DO = "What to do: {text}"
+#: Shared with the result box (gui.send_result_box), so the two say the same thing.
+LATER_TEXT = "{count} more {visits} will go on the next send."
+SLIDES_TEXT = "Some slides could not be drawn for: {labels}. The details are in the log."
+#: The Export row, when TMS results are not set up on this computer: a note, not a problem.
+MSG_NOT_SET_UP_NOTE = "TMS results are not set up on this computer (Settings → TMS Results)."
+
+MSG_ACCEPT_NONE = "There is no saved data in the archive folder to accept."
+TODO_ACCEPT_NONE = "Export the data first (Export All saves it there), then try again."
+MSG_ACCEPT_UNAVAILABLE = "This version of the app cannot do that."
 
 # ----------------------------------------------------------------------------- strings (support report)
 
@@ -78,6 +93,21 @@ def format_age(days: float) -> str:
     return AGE_HOURS.format(n=n, unit="day" if n == 1 else "days")
 
 
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_iso_date(text: str) -> Optional[dt.date]:
+    """``YYYY-MM-DD`` only (the Settings start date). ``12/01/2026`` is refused: it reads as 12 January
+    or 1 December depending on who types it, and the start date decides which visits are sent."""
+    text = (text or "").strip()
+    if not _ISO_DATE.match(text):
+        return None
+    try:
+        return dt.datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
 def parse_date_text(text: str) -> Optional[dt.date]:
     """A date typed by a person (``2026-11-27``, ``20261127``, ``27/11/2026``, ``27 Nov 2026``) or None."""
     text = (text or "").strip()
@@ -110,6 +140,9 @@ def status_lines(status) -> List[str]:
     lines.append(STATUS_DELIVERED.format(count=status.delivered_7d))
     if status.failed:
         lines.append(STATUS_FAILED.format(labels=", ".join(status.failed)))
+    expired = list(getattr(status, "expired", None) or [])     # DeliveryStatus.expired (newer backends)
+    if expired:
+        lines.append(STATUS_EXPIRED.format(days=RETENTION_DAYS, labels=", ".join(expired)))
     return lines
 
 
@@ -194,7 +227,47 @@ def build_support_report(*, app_build: str, tms_send_version: str, settings, sta
     return "\n".join(lines) + "\n"
 
 
+# ----------------------------------------------------------------------------- backend facade
+# The panels talk to ``tms_send`` through the controller or through these helpers, which import it lazily
+# (``tms_send.sender`` pulls in the exporter and, behind it, the analysis modules).
+
+
+def unexpected_text() -> str:
+    """"Something went wrong, so nothing was sent." plus the support-report instruction."""
+    from tms_send import sender
+
+    return f"{sender.MSG_UNEXPECTED} {sender.TODO_SUPPORT}"
+
+
+def log_exception(message: str) -> None:
+    """Write the exception being handled to the TMS send log (the traceback never reaches the screen)."""
+    from tms_send import sender
+
+    sender.log.exception(message)
+
+
+def log_folder() -> Path:
+    """The folder holding the TMS send log."""
+    from tms_send import sender
+
+    return sender.log_path().parent
+
+
 # ----------------------------------------------------------------------------- results made by the GUI itself
+
+
+def error_result(headline: str, what_to_do: str = ""):
+    """A red result with the given wording."""
+    from tms_send.model import LEVEL_ERROR, SendResult
+
+    return SendResult(level=LEVEL_ERROR, headline=headline, what_to_do=what_to_do)
+
+
+def contact_todo() -> str:
+    """"Copy the support report (...) and send it to <contact>." """
+    from tms_send import sender
+
+    return sender.TODO_SUPPORT
 
 
 def no_data_result():
@@ -204,23 +277,30 @@ def no_data_result():
     return SendResult(level=LEVEL_ERROR, headline=MSG_NO_DATA, what_to_do=TODO_NO_DATA)
 
 
-def crash_result():
+def crash_result(where: str = "A send from the GUI failed"):
     """Red result for an unexpected error around a send (the traceback goes to the log only)."""
     from tms_send import sender
     from tms_send.model import LEVEL_ERROR, SendResult
 
-    sender.log.exception("A send from the GUI failed")
+    sender.log.exception(where)
     return SendResult(level=LEVEL_ERROR, headline=sender.MSG_UNEXPECTED, what_to_do=sender.TODO_SUPPORT)
 
 
 def summary_lines(result, note: str = ""):
     """Quick Start summary pop-up: (level, [lines]) for a send result, or ("info", [note]) when nothing was
-    attempted, or None when there is nothing to say."""
+    attempted, or None when there is nothing to say. Says what the result box says: the visits, how many
+    more wait for the next send, slides that could not be drawn, and what to do."""
     if result is None:
         return ("info", [note]) if note else None
     lines = [result.headline]
     if result.sent:
         lines.append(SUMMARY_VISITS.format(labels=", ".join(s.visit.label for s in result.sent)))
+    later = getattr(result, "later", 0)
+    if later:
+        lines.append(LATER_TEXT.format(count=later, visits="visit" if later == 1 else "visits"))
+    slide_problems = [s.visit.label for s in result.sent if s.slide_errors]
+    if slide_problems:
+        lines.append(SLIDES_TEXT.format(labels=", ".join(slide_problems)))
     if result.what_to_do:
         lines.append(SUMMARY_WHAT_TO_DO.format(text=result.what_to_do))
     return (result.level, lines)

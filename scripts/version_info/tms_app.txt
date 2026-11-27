@@ -1,0 +1,16 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(1, 1, 2, 0), prodvers=(1, 1, 2, 0), mask=0x3f, flags=0x0,
+                    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'Sunnybrook Research Institute: ALS Neurophysiology and Neuromodulation Lab'),
+      StringStruct('FileDescription', 'SNBR TMS App'),
+      StringStruct('FileVersion', '1.1.2'),
+      StringStruct('InternalName', 'SNBR_TMS_App'),
+      StringStruct('LegalCopyright', 'Sunnybrook Research Institute: ALS Neurophysiology and Neuromodulation Lab'),
+      StringStruct('OriginalFilename', 'SNBR_TMS_App.exe'),
+      StringStruct('ProductName', 'SNBR TMS App'),
+      StringStruct('ProductVersion', '1.1.2')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

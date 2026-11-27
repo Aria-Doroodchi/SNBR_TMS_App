@@ -1136,7 +1136,7 @@ class AppController:
     # ── Applying exclusions ───────────────────────────────
 
     def _measure_excluded_df(
-        self, df: pd.DataFrame | None, *, exempt_id=None,
+        self, df: pd.DataFrame | None, *, exempt_id=None, use_outlier_bounds: bool = True,
     ) -> pd.DataFrame | None:
         """Return a copy of *df* with excluded test columns blanked (NaN).
 
@@ -1155,10 +1155,13 @@ class AppController:
         *exempt_id* skips one participant entirely (for both mechanisms) — used
         when plotting so the selected participant's own traces still render
         (they are already dropped from cohort means by the plotting layer).
+
+        *use_outlier_bounds* False applies the per-participant exclusions only (the TMS send's frame: the
+        clinic's slides apply the bounds themselves, to the cohort, and keep the visit's own values).
         """
         if df is None or "ID" not in df.columns:
             return df
-        if not self._excluded_tests and not self._outlier_bounds:
+        if not self._excluded_tests and not (use_outlier_bounds and self._outlier_bounds):
             return df
 
         exempt = None
@@ -1186,7 +1189,8 @@ class AppController:
                 ids.isin(manual_pids) if manual_pids
                 else pd.Series(False, index=df.index)
             )
-            row_mask = row_mask | self._outlier_row_mask(df, measure)
+            if use_outlier_bounds:
+                row_mask = row_mask | self._outlier_row_mask(df, measure)
             if exempt is not None:
                 row_mask = row_mask & (ids != exempt)
             if not row_mask.any():
@@ -1313,7 +1317,18 @@ class AppController:
         """
         if self._dataframe is None:
             return None
-        df = self._measure_excluded_df(self._dataframe)
+        return self._export_frame(self._measure_excluded_df(self._dataframe))
+
+    def get_archive_dataframe(self) -> pd.DataFrame | None:
+        """The frame the TMS send uses: ``get_export_dataframe()`` with only the *manual* exclusions
+        applied, not the cohort outlier bounds. The clinic's slides compare the visit's own values with
+        the cohort after the bounds, so the outlier visit must keep its own values here (``tms_send``
+        applies the bounds to the cohort itself). The plain CSV/PDF exports do not use this."""
+        if self._dataframe is None:
+            return None
+        return self._export_frame(self._measure_excluded_df(self._dataframe, use_outlier_bounds=False))
+
+    def _export_frame(self, df: pd.DataFrame) -> pd.DataFrame:
         # When the data came from a schema-stale archive that was NOT re-parsed
         # (the fast "archive as-is" path), the newer parser columns (e.g. SR/SD)
         # are present-but-empty. Exporting them would yield a CSV whose header
@@ -3658,13 +3673,13 @@ class AppController:
     def tms_plan_for_export(self, settings):
         """The "Will send: ..." plan for the Export page (reloads a CSV: call off the Tk thread)."""
         from tms_send import sender
-        return sender.plan_for_export_page(settings, self.get_export_dataframe())
+        return sender.plan_for_export_page(settings, self.get_archive_dataframe())
 
     def tms_export_all_send(self, settings, progress=None):
         """Export All's send step, from the in-memory export frame. Returns a ``SendResult`` (refusals
         come back as a red one, never an exception), or None when there is no data frame to send."""
         from tms_send import sender
-        df = self.get_export_dataframe()
+        df = self.get_archive_dataframe()
         if df is None and settings.configured:
             return None
         return sender.export_all_send(df, settings, progress)
@@ -3725,24 +3740,50 @@ class AppController:
         )
 
     def tms_newest_archive(self, csv_path: str) -> str | None:
-        """The File page's prefill. When *csv_path* is a file inside the TMS archive folder, the newest
-        full CSV of that folder (``sender.pick_archive``); None to leave the entry alone (a CSV from
-        elsewhere, an empty path, no full CSV, or any error). Loads CSVs: call off the Tk thread."""
+        """The File page's / Quick Start's prefill. When TMS results are set up and *csv_path* is a file
+        directly inside the TMS archive folder (not in a subfolder of it), the newest full CSV of that
+        folder (``sender.pick_archive``); None to leave the entry alone (not set up, a CSV from
+        elsewhere or from a subfolder, an empty path, no full CSV, or any error). Loads CSVs: call off the
+        Tk thread. The callers decide *when* to ask (first load only, never over a path the user chose)."""
         try:
             if not (csv_path or "").strip():
                 return None
-            from tms_send import sender
             settings = self.tms_settings()
+            if not settings.configured:
+                return None
             folder = settings.archive_dir
             if folder is None:
                 return None
+            from tms_send import sender
             chosen = Path(csv_path).resolve()
-            if Path(folder).resolve() not in chosen.parents:
+            if chosen.parent != Path(folder).resolve():
                 return None
             picked = sender.pick_archive(Path(folder)).path
             return str(picked) if picked is not None else None
         except Exception:                                   # noqa: BLE001 (keep the saved name)
             return None
+
+    def tms_accept_newest_archive(self, settings, progress=None):
+        """Settings -> TMS Results -> "Accept newest data as the full archive...": hand the newest
+        ``df_*.csv`` of the archive folder to ``sender.accept_archive``. Returns a ``SendResult`` (red
+        when there is nothing to accept or the backend is too old to do it); call off the Tk thread."""
+        from gui import tms_support
+        from tms_send import ARCHIVE_FILE_PREFIX, sender
+
+        accept = getattr(sender, "accept_archive", None)
+        if accept is None:
+            return tms_support.error_result(tms_support.MSG_ACCEPT_UNAVAILABLE, tms_support.contact_todo())
+        folder = settings.archive_dir
+        newest = None
+        try:
+            if folder is not None:
+                names = sorted(p for p in Path(folder).glob(f"{ARCHIVE_FILE_PREFIX}*.csv") if p.is_file())
+                newest = names[-1] if names else None
+        except OSError:
+            newest = None
+        if newest is None:
+            return tms_support.error_result(tms_support.MSG_ACCEPT_NONE, tms_support.TODO_ACCEPT_NONE)
+        return accept(newest, settings)
 
     def _quick_start_send(self, summary: dict, status=None) -> None:
         """Quick Start's send step: the Export row's send, honouring the remembered tick.
@@ -3758,6 +3799,8 @@ class AppController:
         self.set_last_send_result(None)
         try:
             settings = self.tms_settings()
+            if not settings.configured:
+                return          # not set up on this computer: no attempt, no TMS section in the summary
             if not settings.enabled:
                 summary["tms_send_note"] = tms_support.NOTE_SEND_OFF
                 return

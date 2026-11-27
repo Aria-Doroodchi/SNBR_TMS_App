@@ -141,14 +141,24 @@ def test_the_send_row_is_ticked_by_default(export_panel, configured):
     assert any("Settings" in text for text in labels)
 
 
-def test_a_row_that_is_not_set_up_says_so_and_does_not_look_for_visits(export_panel):
+def test_a_row_that_is_not_set_up_is_a_neutral_note_not_a_tick(export_panel):
     export_panel.refresh()
 
     from gui.export_panel import TMS_NOT_SET_UP_NOTE
 
-    assert export_panel._tms_check.get() is True  # the setting's own default
-    assert TMS_NOT_SET_UP_NOTE in export_panel._tms_folders_label.cget("text")
+    assert TMS_NOT_SET_UP_NOTE == "TMS results are not set up on this computer (Settings → TMS Results)."
+    assert export_panel._tms_check.get() is False, "no attempt: the row is not ticked even though enabled"
+    assert export_panel._tms_cb.cget("state") == "disabled"
+    assert export_panel._tms_save_cb.cget("state") == "disabled"
+    assert export_panel._tms_folders_label.cget("text") == TMS_NOT_SET_UP_NOTE
     assert export_panel._tms_plan_var.get() == "", "nothing to work out without folders"
+
+
+def test_a_configured_row_is_enabled_again(export_panel, configured):
+    export_panel.refresh()
+
+    assert export_panel._tms_cb.cget("state") == "normal"
+    assert export_panel._tms_save_cb.cget("state") == "normal"
 
 
 def test_unticking_and_saving_as_default_is_remembered(export_panel, controller, configured, tk_root):
@@ -331,20 +341,44 @@ def test_an_unticked_row_sends_nothing_and_leaves_no_box(export_env, controller,
     assert export_env.targets["csv"].is_file()
 
 
-def test_not_set_up_shows_the_not_set_up_result_without_trying(export_panel, controller, tmp_path,
-                                                                monkeypatch, sync_threads):
+def test_not_set_up_never_attempts_a_send_and_shows_no_red(export_panel, controller, tmp_path,
+                                                            monkeypatch, sync_threads):
     monkeypatch.setattr(controller, "get_export_dataframe",
                         lambda: pd.DataFrame({"Study": ["SNBR"], "ID": [1]}))
     monkeypatch.setattr(sender, "save_archive",
                         lambda *a, **k: pytest.fail("must not save an archive when not set up"))
+    monkeypatch.setattr(controller, "tms_export_all_send",
+                        lambda *a, **k: pytest.fail("must not even try to send when not set up"))
     export_panel.refresh()
 
-    _run_export(export_panel, csv=False, pdf=False)
+    # Only the (disabled, unticked) send row: nothing is selected, and that is all it says.
+    export_panel._handle_export()
+    assert export_panel._status_var.get() == "Nothing selected for export."
+    assert export_panel._send_box.level == ""
 
-    box = export_panel._send_box
-    assert box.level == LEVEL_ERROR
-    assert box.texts[0] == sender.MSG_NOT_SET_UP
-    assert sender.TODO_NOT_SET_UP in box.texts
+    # Even a worker that is handed the settings does not send.
+    _run_export(export_panel, csv=False, pdf=False)
+    assert export_panel._send_box.level == ""
+    assert controller.get_last_send_result() is None
+
+
+def test_export_all_with_a_csv_but_not_set_up_exports_and_stays_quiet_about_tms(
+        export_env, controller, monkeypatch, tmp_path):
+    tms_settings.save_enabled(True)
+    monkeypatch.setattr(controller, "tms_export_all_send",
+                        lambda *a, **k: pytest.fail("not set up: no send"))
+    # export_env's ``configured`` made the setup; undo it for this test.
+    from tms_send.model import TmsSettings
+    monkeypatch.setattr(controller, "tms_settings", lambda: TmsSettings(enabled=True))
+    export_env.refresh()
+    export_env._csv_check.set(True)
+    export_env._pdf_check.set(False)
+
+    export_env._handle_export()
+
+    assert export_env.targets["csv"].is_file()
+    assert export_env._send_box.level == ""
+    assert export_env._status_var.get().startswith("Export complete")
 
 
 def test_a_send_with_no_data_frame_says_so(export_panel, controller, configured, monkeypatch,
@@ -591,7 +625,47 @@ def test_the_start_date_can_be_changed_only_in_change_mode_and_must_be_a_date(ta
     assert "not a date" in tab._message.cget("text")
     assert tms_settings.load().start_date == dt.date.today()
 
-    tab._start_var.set("2026-01-05")
+    later = dt.date.today() + dt.timedelta(days=3)
+    tab._start_var.set(later.isoformat())
+    asked = _answers(tab, monkeypatch)
+    tab._on_save()
+
+    assert asked == [], "a later start date needs no question"
+    assert tms_settings.load().start_date == later
+    assert tab._message.cget("text") == "Saved."
+
+
+def test_the_start_date_must_be_typed_year_first(tab, configured, monkeypatch, folders):
+    for text in ("12/01/2026", "20260105", "5 Jan 2026", "2026-1-5"):
+        _edit(tab, monkeypatch, folders["archive"], folders["outbox"], folders["receipts"], start=text)
+        asked = _answers(tab, monkeypatch)
+        tab._on_save()
+        assert tab._message.cget("text") == tab_module().MSG_BAD_START, text
+        assert asked == []
+        assert tms_settings.load().start_date == dt.date.today()
+
+
+def tab_module():
+    import gui.tms_results_tab as module
+    return module
+
+
+def test_moving_the_start_date_earlier_asks_first_and_declining_saves_nothing(tab, configured, monkeypatch,
+                                                                              folders):
+    _edit(tab, monkeypatch, folders["archive"], folders["outbox"], folders["receipts"], start="2026-01-05")
+    asked = _answers(tab, monkeypatch, False)
+
+    tab._on_save()
+
+    assert asked == [("Earlier start date",
+                      "Visits from 5 Jan 2026 on that were not sent before will be sent. Continue?")]
+    assert tms_settings.load().start_date == dt.date.today()
+
+
+def test_moving_the_start_date_earlier_is_saved_after_yes(tab, configured, monkeypatch, folders):
+    _edit(tab, monkeypatch, folders["archive"], folders["outbox"], folders["receipts"], start="2026-01-05")
+    _answers(tab, monkeypatch, True)
+
     tab._on_save()
 
     assert tms_settings.load().start_date == dt.date(2026, 1, 5)
@@ -797,9 +871,9 @@ def _refresh_and_wait(welcome, tk_root, monkeypatch):
     calls = []
     original = welcome._show_attention
 
-    def recording(generation, line):
+    def recording(generation, line, neutral=False):
         calls.append(line)
-        original(generation, line)
+        original(generation, line, neutral)
 
     monkeypatch.setattr(welcome, "_show_attention", recording)
     welcome.refresh()
@@ -814,6 +888,8 @@ def test_not_set_up_shows_the_line_on_refresh(welcome, tk_root, monkeypatch):
     assert calls[1] == tms_status.ATTENTION_NOT_SET_UP
     assert welcome._tms_label.cget("text") == tms_status.ATTENTION_NOT_SET_UP
     assert welcome._tms_label.winfo_manager()
+    from gui.welcome_panel import TMS_ATTENTION_AMBER
+    assert welcome._tms_label.cget("text_color") != TMS_ATTENTION_AMBER, "not set up is a note, not a warning"
 
 
 def test_a_healthy_setup_shows_no_line(welcome, tk_root, configured, monkeypatch):
@@ -973,12 +1049,45 @@ def test_the_file_page_fills_in_the_newest_archive_off_the_tk_thread(
 
     monkeypatch.setattr(controller, "tms_newest_archive", newest)
     controller.set_paths(mem_path=[], csv_path=str(old))
+    from gui.file_panel import FilePanel
 
-    file_panel.refresh()
+    fresh = FilePanel(tk_root, controller, on_next=lambda: None)    # the first load of the page
+    try:
+        assert fresh._csv_var.get() == str(old), "the saved name first; no waiting for the CSVs"
+        assert run_mainloop_until(tk_root, lambda: fresh._csv_var.get() == str(new))
+        assert seen["thread"] is not threading.main_thread()
+    finally:
+        fresh.destroy()
 
-    assert file_panel._csv_var.get() == str(old), "the saved name first; no waiting for the CSVs"
-    assert run_mainloop_until(tk_root, lambda: file_panel._csv_var.get() == str(new))
-    assert seen["thread"] is not threading.main_thread()
+
+def test_the_file_page_looks_only_on_its_first_load(tk_root, controller, configured, monkeypatch):
+    old = _csv(configured["archive"], "df_20261101000000.csv")
+    asked = []
+    monkeypatch.setattr(controller, "tms_newest_archive", lambda path: asked.append(path))
+    controller.set_paths(mem_path=[], csv_path=str(old))
+    from gui.file_panel import FilePanel
+
+    panel = FilePanel(tk_root, controller, on_next=lambda: None)
+    try:
+        run_mainloop_until(tk_root, lambda: len(asked) >= 1)
+        panel.refresh()
+        panel.refresh()
+        tk_root.update()
+        assert len(asked) == 1, "going back to the page must not look again"
+    finally:
+        panel.destroy()
+
+
+def test_the_file_page_leaves_a_path_the_tech_chose_before_the_answer_arrives(file_panel):
+    file_panel._set_csv("saved.csv")
+    file_panel._csv_touched = False
+    file_panel._csv_var.set("chosen_with_browse.csv")   # not the page's own write
+
+    assert file_panel._csv_touched is True
+    file_panel._csv_var.set("saved.csv")                # even if it is typed back to the saved name
+    file_panel._apply_archive_prefill(file_panel._prefill_generation, "saved.csv", "newest.csv")
+
+    assert file_panel._csv_var.get() == "saved.csv"
 
 
 def test_the_file_page_does_not_overwrite_what_the_tech_typed_meanwhile(file_panel):
@@ -1064,15 +1173,18 @@ def test_the_quick_start_send_still_runs_when_the_csv_failed(quick_export, confi
     assert quick_export.get_last_send_result().level == LEVEL_OK, "the clinic still gets the visit"
 
 
-def test_quick_start_not_set_up_gives_the_not_set_up_result_without_trying(quick_export, monkeypatch):
+def test_quick_start_not_set_up_makes_no_attempt_and_adds_no_tms_section(quick_export, monkeypatch):
     monkeypatch.setattr(sender, "save_archive",
                         lambda *a, **k: pytest.fail("must not write an archive when not set up"))
+    monkeypatch.setattr(quick_export, "tms_export_all_send",
+                        lambda *a, **k: pytest.fail("must not try to send when not set up"))
 
     summary = quick_export.run_default_phases(6, 7)
 
-    assert summary["tms_send"].level == LEVEL_ERROR
-    assert summary["tms_send"].headline == sender.MSG_NOT_SET_UP
-    assert summary["tms_send"].what_to_do == sender.TODO_NOT_SET_UP
+    assert summary["tms_send"] is None
+    assert summary["tms_send_note"] == ""
+    assert tms_support.summary_lines(summary["tms_send"], summary["tms_send_note"]) is None
+    assert quick_export.get_last_send_result() is None
     assert quick_export.paths["csv"].is_file(), "the exports are not affected"
 
 
@@ -1218,3 +1330,224 @@ def test_the_welcome_quick_start_worker_runs_the_load_off_the_tk_thread(tk_root,
         assert done[0]["csv_file"] == str(new)
     finally:
         panel.destroy()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Review fixes (V1, V2, V15, S17, the unbounded send frame, accept archive, expired deliveries)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_next_is_disabled_and_ignored_while_export_all_runs(export_env):
+    called = []
+    export_env._on_next = lambda: called.append(1)
+
+    export_env._set_busy(True)
+    assert export_env._next_btn.cget("state") == "disabled"
+    export_env._handle_next()
+    assert called == [], "Next must not leave the page under a running export"
+
+    export_env._set_busy(False)
+    assert export_env._next_btn.cget("state") == "normal"
+    export_env._handle_next()
+    assert called == [1]
+
+
+def test_a_failed_send_alone_is_not_reported_as_export_complete(export_env, controller, monkeypatch):
+    from gui.theme import ERROR_COLOR
+
+    red = SendResult(level=LEVEL_ERROR, headline="Nothing was sent.", what_to_do="Fix it.")
+    monkeypatch.setattr(controller, "tms_export_all_send", lambda s, progress=None: red)
+
+    _run_export(export_env, csv=False, pdf=False)
+
+    assert export_env._status_var.get() == "Nothing was sent."
+    assert export_env._status_label.cget("text_color") == ERROR_COLOR
+    assert export_env._next_btn.cget("state") == "normal"
+
+
+def test_a_good_send_alone_says_what_it_did_in_green(export_env, controller, monkeypatch):
+    from gui.theme import SUCCESS_COLOR
+
+    ok = _ok_result()
+    monkeypatch.setattr(controller, "tms_export_all_send", lambda s, progress=None: ok)
+
+    _run_export(export_env, csv=False, pdf=False)
+
+    assert export_env._status_var.get() == ok.headline
+    assert export_env._status_label.cget("text_color") == SUCCESS_COLOR
+
+
+def test_csv_ok_but_send_failed_still_flags_the_send_in_red(export_env, controller, monkeypatch):
+    from gui.theme import ERROR_COLOR
+
+    red = SendResult(level=LEVEL_ERROR, headline="Nothing was sent.", what_to_do="Fix it.")
+    monkeypatch.setattr(controller, "tms_export_all_send", lambda s, progress=None: red)
+
+    _run_export(export_env, csv=True, pdf=False)
+
+    text = export_env._status_var.get()
+    assert text.startswith("Export complete:") and "The TMS results were not sent." in text
+    assert export_env._status_label.cget("text_color") == ERROR_COLOR
+
+
+def test_remember_this_choice_for_the_send_row_is_saved_even_when_the_csv_failed(
+        export_env, controller, monkeypatch):
+    monkeypatch.setattr(controller, "resolve_export_target",
+                        lambda kind, folder, name: (_ for _ in ()).throw(OSError("disk full")))
+    export_env._tms_check.set(False)
+    export_env._save_tms_default.set(True)
+
+    _run_export(export_env, csv=True, pdf=False, send=False)
+
+    assert export_env._status_var.get().startswith("Export failed")
+    assert tms_settings.load().enabled is False
+
+
+def test_the_export_pages_send_gets_the_frame_without_outlier_bounds(export_panel, controller, configured,
+                                                                     monkeypatch, sync_threads):
+    from test_outlier_bounds import _make_df
+
+    controller.set_dataframe(_make_df())
+    controller.clear_excluded_tests()
+    controller.set_outlier_bound("t_sici", None, 2.0)       # participant 3 (avg 5.0) is an outlier
+    got = {}
+
+    def fake_send(df, settings, progress=None):
+        got["df"] = df
+        return _ok_result()
+
+    monkeypatch.setattr(sender, "export_all_send", fake_send)
+    export_panel.refresh()
+
+    result = export_panel._run_tms_send(controller.tms_settings())
+
+    assert result.level == LEVEL_OK
+    sent = got["df"]
+    assert sent.loc[sent["ID"] == 3, "T_SICI_avg"].tolist() == [5.0], "the visit keeps its own value"
+    exported = controller.get_export_dataframe()
+    assert exported.loc[exported["ID"] == 3, "T_SICI_avg"].isna().all(), "the CSV export still blanks it"
+
+
+def test_cancel_is_disabled_while_a_save_is_being_checked(tab, configured, monkeypatch, folders):
+    _edit(tab, monkeypatch, folders["archive"], folders["outbox"], folders["receipts"])
+
+    tab._set_busy(True, "Checking…")
+    assert tab._cancel_btn.cget("state") == "disabled"
+    tab._on_cancel_edit()
+    assert tab._editing is True, "a busy tab ignores Cancel"
+
+    tab._set_busy(False)
+    assert tab._cancel_btn.cget("state") == "normal"
+
+
+def test_a_save_answer_that_arrives_after_edit_mode_was_left_saves_nothing(tab, configured, monkeypatch,
+                                                                         folders, tmp_path):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    _edit(tab, monkeypatch, folders["archive"], other, folders["receipts"])
+    generation = tab._edit_generation
+    saves = []
+    monkeypatch.setattr(tab._controller, "tms_save_folders", lambda *a, **k: saves.append(a) or [])
+
+    tab._set_busy(True, "Checking…")
+    tab._leave_edit_mode()                      # what refresh() on a page show (or Cancel) does
+    tab._after_validate(generation, str(folders["archive"]), str(other), str(folders["receipts"]), None,
+                        [CheckItem("Outbox", CHECK_OK, "fine")])
+
+    assert saves == []
+    assert tms_settings.load().outbox_dir == configured["outbox"]
+    assert tab._busy is False
+
+    tab._save(generation, str(folders["archive"]), str(other), str(folders["receipts"]), None, False)
+    assert saves == [], "the create-folder 'Yes' of an old edit session saves nothing either"
+
+
+def test_refresh_while_a_save_is_checking_drops_that_save(tab, configured, monkeypatch, folders, tmp_path):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    _edit(tab, monkeypatch, folders["archive"], other, folders["receipts"])
+    held = []
+    monkeypatch.setattr(tab._controller, "tms_validate_folders", lambda *a: [])
+    # Hold back only the validation's answer; everything else (the status block) is delivered at once.
+    monkeypatch.setattr(tab, "_post",
+                        lambda cb, *a: held.append((cb, a)) if cb == tab._after_validate else cb(*a))
+
+    tab._on_save()
+    assert tab._busy is True
+    tab.refresh()                                                            # the page is shown again
+    callback, args = held[-1]
+    callback(*args)                                                          # the answer lands now
+
+    assert tms_settings.load().outbox_dir == configured["outbox"]
+
+
+def test_accept_newest_data_warns_first_then_runs_and_shows_the_result(tab, controller, configured,
+                                                                      monkeypatch):
+    asked = _answers(tab, monkeypatch, True)
+    seen = {}
+
+    def accept(settings, progress=None):
+        seen["settings"] = settings
+        return SendResult(level=LEVEL_OK, headline="The newest data is now the full archive.")
+
+    monkeypatch.setattr(controller, "tms_accept_newest_archive", accept)
+
+    tab._on_accept_archive()
+
+    assert asked[0][0] == "Accept newest data"
+    assert "Only do this if the data is complete. Ask Ali Doroodchi if unsure." in asked[0][1]
+    assert seen["settings"].configured
+    assert tab._result_box.texts[0] == "The newest data is now the full archive."
+    assert tab._accept_btn.cget("text") == "Accept newest data as the full archive…"
+
+
+def test_accept_newest_data_declined_does_nothing(tab, controller, configured, monkeypatch):
+    _answers(tab, monkeypatch, False)
+    monkeypatch.setattr(controller, "tms_accept_newest_archive",
+                        lambda *a, **k: pytest.fail("declined"))
+
+    tab._on_accept_archive()
+
+    assert tab._result_box.level == ""
+
+
+def test_accept_newest_data_that_raises_is_a_red_box(tab, controller, configured, monkeypatch):
+    _answers(tab, monkeypatch, True)
+
+    def boom(settings, progress=None):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(controller, "tms_accept_newest_archive", boom)
+
+    tab._on_accept_archive()
+
+    assert tab._result_box.level == LEVEL_ERROR
+
+
+def test_the_status_block_names_visits_that_were_never_delivered(tab, configured, monkeypatch):
+    from tms_send.model import DeliveryStatus
+
+    status = DeliveryStatus()
+    status.expired = ["SNBR-195 (20 Oct 2026)"]
+    monkeypatch.setattr(tab._controller, "tms_delivery_status", lambda settings: status)
+
+    tab._start_status()
+
+    assert ("Never delivered (removed after 30 days): SNBR-195 (20 Oct 2026). Use Resend a visit…"
+            in tab._status_label.cget("text"))
+
+
+def test_the_quick_start_summary_shows_later_visits_and_slide_problems(tk_root):
+    from gui.welcome_panel import WelcomePanel
+
+    frame = ctk.CTkFrame(tk_root)
+    try:
+        result = _ok_result()
+        result.later = 3
+        result.sent[0].slide_errors = ["Slide 4"]
+        WelcomePanel._add_tms_summary(frame, 0, {"tms_send": result})
+        assert _labels(frame) == [
+            "TMS results", result.headline, "Visits: SNBR-195 (27 Nov 2026)",
+            "3 more visits will go on the next send.",
+            "Some slides could not be drawn for: SNBR-195 (27 Nov 2026). The details are in the log."]
+    finally:
+        frame.destroy()

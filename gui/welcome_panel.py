@@ -583,21 +583,26 @@ class WelcomePanel(ctk.CTkFrame):
         ).start()
 
     def _attention_worker(self, generation: int):
+        neutral = False
         try:
             settings = self._controller.tms_settings()
             line = self._controller.tms_attention_line(settings)
+            neutral = not settings.configured    # "not set up" is information, not a warning
         except Exception:
             line = None  # a status line must never get in the way of starting the app
         try:
-            self.after(0, self._show_attention, generation, line)
+            self.after(0, self._show_attention, generation, line, neutral)
         except (RuntimeError, tkinter.TclError):
             pass
 
-    def _show_attention(self, generation: int, line):
+    def _show_attention(self, generation: int, line, neutral: bool = False):
+        """*neutral*: the line is a plain note (TMS results are not set up on this computer), so it is
+        drawn in the quiet text colour; a real problem (visits waiting for days) stays amber."""
         if generation != self._attention_generation:
             return
         if line:
-            self._tms_label.configure(text=line)
+            self._tms_label.configure(
+                text=line, text_color=SUBTITLE_COLOR if neutral else TMS_ATTENTION_AMBER)
             if not self._tms_label.winfo_manager():
                 self._tms_label.pack(pady=(0, 8), before=self._status_label)
         else:

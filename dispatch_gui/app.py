@@ -62,7 +62,10 @@ _PATH_KINDS = {
     "identified_dir": ps.KIND_WRITE_DIR,
     "ledger_path": ps.KIND_WRITE_FILE,
     "handoff_lab_list_dir": ps.KIND_DIR,
-    "handoff_sri_list_dir": ps.KIND_WRITE_DIR,
+    # Written to, but NOT created when missing: handoff.visit_list.AppendOnlyList.append raises on a missing
+    # folder on purpose (a typo'd path must not start a second, empty list the lab never reads), and
+    # validate_settings refuses it. So the status line says "Not found", never "will be created".
+    "handoff_sri_list_dir": ps.KIND_DIR,
 }
 
 _STATUS_COLOR = {
