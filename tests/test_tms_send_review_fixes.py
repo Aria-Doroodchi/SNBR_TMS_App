@@ -418,6 +418,7 @@ class StateFileTests(base.SenderTestCase):
     def test_adoption_only_when_the_bundle_was_made_from_the_same_data(self):
         """S11: a lost state adopts outbox bundles, except one whose manifest data_hash differs."""
         self._send()
+        snd.close_logging()    # an open log file cannot be deleted on Windows
         shutil.rmtree(snd.home_dir())
         rows = base.synthetic_rows()
         for r in _visit_rows(rows, 196, date="21/11/2026"):
@@ -435,6 +436,7 @@ class StateFileTests(base.SenderTestCase):
             m = json.loads((folder / "manifest.json").read_text())
             del m["data_hash"]
             (folder / "manifest.json").write_text(json.dumps(m))
+        snd.close_logging()    # an open log file cannot be deleted on Windows
         shutil.rmtree(snd.home_dir())
         rows = base.synthetic_rows()
         for r in _visit_rows(rows, 196, date="21/11/2026"):

@@ -1149,6 +1149,7 @@ class PlanAndSendTests(SenderTestCase):
         # one of them was delivered (receipt, bundle already gone from the outbox) before the state was lost
         shutil.rmtree(self.outbox / "SNBR-196_20261121")
         (self.receipts / "SNBR-196_20261121.json").write_text("{}")
+        snd.close_logging()    # an open log file cannot be deleted on Windows
         shutil.rmtree(snd.home_dir())
         before = self._bundles()
         plan = self._plan()
