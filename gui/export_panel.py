@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import tkinter
 import traceback
 from pathlib import Path
 from tkinter import filedialog
@@ -14,6 +13,7 @@ from core.user_settings import (
     save_defaults, KEY_EXPORT_CSV, KEY_EXPORT_PDF,
     STEP_EXPORT_CSV, STEP_EXPORT_PDF,
 )
+from gui.ui_queue import UiQueue
 from gui.theme import (
     FONT_TITLE, FONT_HEADING, FONT_BODY, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, SUCCESS_COLOR, DISABLED_FG, SUBTITLE_COLOR,
@@ -50,6 +50,7 @@ class ExportPanel(ctk.CTkFrame):
 
     def __init__(self, parent, controller, on_next, on_back, footer=None):
         super().__init__(parent, fg_color="transparent")
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
         # The pinned bar at the bottom of the window; see gui.page_shell.
         self._footer = resolve_footer(self, footer)
         self._controller = controller
@@ -526,11 +527,8 @@ class ExportPanel(ctk.CTkFrame):
         tms_support.open_folder(self._controller.tms_log_folder())
 
     def _post(self, callback, *args):
-        """``after(0, ...)`` from a worker thread; quiet when the window is already gone."""
-        try:
-            self.after(0, callback, *args)
-        except (RuntimeError, tkinter.TclError):
-            pass
+        """Hand a worker's result to the Tk thread (queue only, see gui.ui_queue); dropped if the window is gone."""
+        self._ui.post(callback, *args)
 
     # ── Export logic ───────────────────────────────────────
 

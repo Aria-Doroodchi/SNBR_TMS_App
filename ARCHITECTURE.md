@@ -58,8 +58,9 @@ file from a plain script or a unit test — no window required. And because the 
 
 **Threading:** the GUI must stay responsive, so any slow work (parsing hundreds of files, drawing
 graphs, sending email, syncing) runs on a **background thread**. When it finishes, the result is
-handed back to the screen safely via `self.after(0, ...)`. Nothing heavy runs on the main window
-thread.
+handed back to the screen safely: older panels use `self.after(0, ...)`, newer code posts through
+`gui/ui_queue.py` (`UiQueue.post`), which never touches Tk off the main thread (an `after` from a worker
+while the window is still being built crashes Windows). Nothing heavy runs on the main window thread.
 
 ---
 

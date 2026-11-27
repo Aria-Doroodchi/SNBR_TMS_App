@@ -318,6 +318,22 @@ def setup_logging() -> Path:
     return path
 
 
+def close_logging() -> None:
+    """Close the log file and detach its handler; the next ``setup_logging`` opens it again.
+
+    An open file cannot be deleted on Windows, so anything that removes the home folder (tests that
+    simulate a lost state) closes the log first.
+    """
+    root = logging.getLogger(LOGGER_NAME)
+    with _log_lock:
+        for h in [h for h in root.handlers if getattr(h, "_tms_send", False)]:
+            root.removeHandler(h)
+            try:
+                h.close()
+            except Exception:                      # noqa: BLE001
+                pass
+
+
 def _log_failure(what: str, exc: BaseException, level: int = logging.ERROR) -> None:
     """Log *what* with the exception's class and location only (no message, no traceback)."""
     log.log(level, "%s: %s", what, ex.error_location(exc))

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import threading
-import tkinter
 import traceback
 from pathlib import Path
 
 import customtkinter as ctk
+from gui.ui_queue import UiQueue
 from gui.theme import (
     FONT_TITLE, FONT_HEADING, FONT_SMALL, FONT_SUBTITLE, FONT_BUTTON,
     ACCENT_COLOR, ACCENT_HOVER, ERROR_COLOR, SUCCESS_COLOR, DISABLED_FG, SUBTITLE_COLOR,
@@ -129,6 +129,7 @@ class WelcomePanel(ctk.CTkFrame):
     def __init__(self, parent, controller, on_done, on_custom, on_redirect,
                  footer=None, on_new_visit_settings=None, on_tms_results=None):
         super().__init__(parent, fg_color="transparent")
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
         # The pinned bar at the bottom of the window; see gui.page_shell.
         self._footer = resolve_footer(self, footer)
         self._controller = controller
@@ -298,13 +299,13 @@ class WelcomePanel(ctk.CTkFrame):
             self._run_quick_start()
         except Exception:
             tb = traceback.format_exc()
-            self.after(0, self._on_error, f"Quick Start failed:\n{tb}")
+            self._ui.post(self._on_error, f"Quick Start failed:\n{tb}")
 
     def _run_quick_start(self):
         ctrl = self._controller
 
         def _status(msg):
-            self.after(0, self._update_status, msg)
+            self._ui.post(self._update_status, msg)
 
         summary = ctrl.run_default_phases(
             from_index=0,
@@ -312,7 +313,7 @@ class WelcomePanel(ctk.CTkFrame):
             status_callback=_status,
         )
 
-        self.after(0, self._on_quick_start_done, summary)
+        self._ui.post(self._on_quick_start_done, summary)
 
     # ── Reports for new visits ─────────────────────────────
 
@@ -335,12 +336,12 @@ class WelcomePanel(ctk.CTkFrame):
     def _new_visits_worker(self):
         try:
             summary = self._controller.prepare_new_visit_reports(
-                status_callback=lambda msg: self.after(0, self._update_status, msg),
+                status_callback=lambda msg: self._ui.post(self._update_status, msg),
             )
         except Exception as exc:
-            self.after(0, self._on_error, f"Preparing reports failed: {type(exc).__name__}: {exc}")
+            self._ui.post(self._on_error, f"Preparing reports failed: {type(exc).__name__}: {exc}")
             return
-        self.after(0, self._on_new_visits_done, summary)
+        self._ui.post(self._on_new_visits_done, summary)
 
     def _on_new_visits_done(self, summary: dict):
         self._set_busy(False)
@@ -590,10 +591,7 @@ class WelcomePanel(ctk.CTkFrame):
             neutral = not settings.configured    # "not set up" is information, not a warning
         except Exception:
             line = None  # a status line must never get in the way of starting the app
-        try:
-            self.after(0, self._show_attention, generation, line, neutral)
-        except (RuntimeError, tkinter.TclError):
-            pass
+        self._ui.post(self._show_attention, generation, line, neutral)
 
     def _show_attention(self, generation: int, line, neutral: bool = False):
         """*neutral*: the line is a plain note (TMS results are not set up on this computer), so it is

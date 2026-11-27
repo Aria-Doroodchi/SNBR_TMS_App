@@ -6,7 +6,7 @@ graph that visit can draw; untick what you do not want; **Export report**
 writes the PDF with the patient's identity stamped on its cover.
 
 All backend work goes through :class:`clinical_gui.controller.ClinicalController`
-on a background thread; results come back via ``after(0, ...)``.
+on a background thread; results come back through ``gui.ui_queue.UiQueue``.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from clinical_gui import path_status as ps
 from clinical_gui.controller import ClinicalController
 from clinical_gui.graphs_panel import ClinicalGraphsPanel
 from gui.page_shell import FOOTER_BORDER_COLOR, FOOTER_FG_COLOR
+from gui.ui_queue import UiQueue
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,
     ERROR_COLOR, FONT_BODY, FONT_BUTTON, FONT_HEADING, FONT_SMALL, FONT_SUBTITLE,
@@ -84,6 +85,7 @@ class ClinicalApp(ctk.CTk):
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         self.minsize(1000, 660)
         self._apply_window_icon()
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
 
         self._controller = controller or ClinicalController()
         self._busy = False
@@ -447,9 +449,9 @@ class ClinicalApp(ctk.CTk):
                 # Passed as an argument, not read by a lambda later: Python
                 # unbinds ``exc`` when this block ends, so a lambda raised
                 # NameError inside Tk and the window stayed busy for good.
-                self.after(0, on_error, exc)
+                self._ui.post(on_error, exc)
                 return
-            self.after(0, self._deliver, on_done, on_error, result)
+            self._ui.post(self._deliver, on_done, on_error, result)
         threading.Thread(target=target, daemon=True).start()
 
     def _deliver(self, on_done, on_error, result):

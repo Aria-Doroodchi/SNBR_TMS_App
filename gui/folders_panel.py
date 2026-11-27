@@ -24,6 +24,7 @@ from tkinter import filedialog
 import customtkinter as ctk
 
 from core import folder_settings
+from gui.ui_queue import UiQueue
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,
     ERROR_COLOR, FONT_BODY, FONT_BUTTON, FONT_HEADING, FONT_SMALL, SUBTITLE_COLOR, SUCCESS_COLOR,
@@ -295,6 +296,7 @@ class FoldersTab(ctk.CTkFrame):
 
     def __init__(self, parent, controller, on_changed=None):
         super().__init__(parent, fg_color="transparent")
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
         self._controller = controller
         self._on_changed = on_changed
         self._views: dict[str, _FieldView] = {}
@@ -329,11 +331,8 @@ class FoldersTab(ctk.CTkFrame):
         return folder_settings.normalise(field, value)
 
     def _post(self, callback, *args):
-        """``after(0, ...)`` from a worker thread; quiet when the window is already gone."""
-        try:
-            self.after(0, callback, *args)
-        except (RuntimeError, tkinter.TclError):
-            pass
+        """Hand a worker's result to the Tk thread (queue only, see gui.ui_queue); dropped if the window is gone."""
+        self._ui.post(callback, *args)
 
     def _spawn(self, target, *args):
         """Run *target* off the Tk thread (tests replace this with a direct call)."""

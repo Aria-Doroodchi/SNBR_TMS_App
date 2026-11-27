@@ -20,6 +20,7 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+from gui.ui_queue import UiQueue
 from gui.theme import (
     ACCENT_COLOR, ACCENT_HOVER, BUTTON_HEIGHT, CORNER_RADIUS, DISABLED_FG, ENTRY_HEIGHT,
     ERROR_COLOR, FONT_BODY, FONT_BUTTON, FONT_HEADING, FONT_SMALL, PAD_X, PAD_Y,
@@ -54,6 +55,7 @@ class NewVisitSettingsTab(ctk.CTkFrame):
 
     def __init__(self, parent, controller, on_folders_saved=None):
         super().__init__(parent, fg_color="transparent")
+        self._ui = UiQueue(self)    # worker threads hand back through this, never through after()
         self._controller = controller
         # Called after the three folders were saved here, so the Folders tab shows them (and a later
         # Save there cannot put an older value back).
@@ -384,17 +386,17 @@ class NewVisitSettingsTab(ctk.CTkFrame):
         self.show_message("Loading the data...", warn=True)
 
         def status(msg):
-            self.after(0, self.show_message, msg, False, True)
+            self._ui.post(self.show_message, msg, False, True)
 
         def work():
             try:
                 result = self._controller.setup_handoff_list(status_callback=status)
             except Exception as exc:
-                # Passed to after() as an argument: a lambda reading ``exc``
+                # Passed to post() as an argument: a lambda reading ``exc``
                 # later would find it unbound once this block ends.
-                self.after(0, self._on_setup_failed, exc)
+                self._ui.post(self._on_setup_failed, exc)
                 return
-            self.after(0, self._on_setup_done, result)
+            self._ui.post(self._on_setup_done, result)
 
         threading.Thread(target=work, daemon=True).start()
 

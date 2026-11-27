@@ -73,13 +73,42 @@ def _label_texts(widget):
     ]
 
 
+_HOLDERS: list = []
+
+
+def _holder(tk_root):
+    """A frame on the session root for a panel; destroyed after the test (see ``_destroy_holders``)."""
+    import customtkinter as ctk
+
+    holder = ctk.CTkFrame(tk_root)
+    _HOLDERS.append(holder)
+    return holder
+
+
+@pytest.fixture(autouse=True)
+def _destroy_holders():
+    """Take each test's panels down again.
+
+    The Settings page is large (about 1,400 windows with the Folders and TMS Results tabs); left standing,
+    two of these tests were enough to use up the desktop heap of the Windows build PC's non-interactive
+    session, and the next window built in the run (``Menu`` in a later file) aborted the whole process.
+    """
+    yield
+    while _HOLDERS:
+        holder = _HOLDERS.pop()
+        try:
+            holder.destroy()
+        except Exception:
+            pass
+
+
 def _build_panel(tk_root, controller):
     """A DataModePanel on the session-wide root (see tests/conftest.py)."""
     import customtkinter as ctk
 
     from gui.data_mode_panel import DataModePanel
 
-    holder = ctk.CTkFrame(tk_root)
+    holder = _holder(tk_root)
     return DataModePanel(
         holder, controller, on_next=lambda: None, on_back=lambda: None,
     )
@@ -334,7 +363,7 @@ def test_the_settings_page_names_the_saved_mode(tk_root):
 
     save_defaults(**{KEY_DATA_MODE: DATA_MODE_FULL_PARSE})
     panel = SettingsPanel(
-        ctk.CTkFrame(tk_root), AppController(), on_back=lambda: None,
+        _holder(tk_root), AppController(), on_back=lambda: None,
     )
 
     panel.refresh()
@@ -350,7 +379,7 @@ def test_the_settings_page_says_so_when_no_mode_is_saved(tk_root):
     from gui.settings_panel import SettingsPanel
 
     panel = SettingsPanel(
-        ctk.CTkFrame(tk_root), AppController(), on_back=lambda: None,
+        _holder(tk_root), AppController(), on_back=lambda: None,
     )
 
     panel.refresh()
