@@ -1112,7 +1112,7 @@ def test_the_summary_popup_section_is_coloured_by_level_and_carries_what_to_do(t
         green = _ok_result()
         WelcomePanel._add_tms_summary(frame, 0, {"tms_send": green})
         assert _labels(frame) == [
-            "TMS results", "Sent 1 visit. They reach the fellow app in about 15 minutes.",
+            "TMS results", "Sent 1 visit. It reaches the fellow app in about 15 minutes.",
             "Visits: SNBR-195 (27 Nov 2026)"]
 
         for child in frame.winfo_children():
