@@ -23,6 +23,9 @@ unconditional, so a new test cannot forget.
 It also removes a known trap: the GUI widget tree depends on the saved defaults,
 so a comparison checkout without that gitignored file renders the Settings page
 differently for reasons that have nothing to do with the code under test.
+
+**TMS send isolation.** ``_isolate_tms_send`` gives every test its own ``SNBR_TMS_SEND_HOME`` and removes the
+OneDrive environment variables (see its docstring).
 """
 
 from __future__ import annotations
@@ -115,4 +118,23 @@ def _isolate_user_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(
         clinical_settings, "_SETTINGS_FILE", tmp_path / "clinical_settings.json",
     )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tms_send(tmp_path, monkeypatch):
+    """Keep ``tms_send`` away from the developer's real folders for every test.
+
+    * ``SNBR_TMS_SEND_HOME`` -> a per-test directory: state file, log and outbox bookkeeping land there,
+      never in ``~/Library/Application Support/SNBR_TMS_App/tms_send`` (or %APPDATA% on Windows). Without
+      it a test run created ``tms_send.log`` in the real application folder.
+    * The OneDrive variables are removed so the default outbox/receipts and the "inside OneDrive" checks
+      do not depend on the machine running the tests. A test that needs OneDrive sets them itself
+      (``monkeypatch.setenv``), which runs after this fixture.
+    """
+    home = tmp_path / "tms_send_home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("SNBR_TMS_SEND_HOME", str(home))
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        monkeypatch.delenv(var, raising=False)
     yield
