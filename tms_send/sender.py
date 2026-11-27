@@ -86,7 +86,7 @@ Progress = Callable[[str, int, int], None]
 SUPPORT_REPORT = "Settings → TMS Results → Copy support report"
 
 #: green. {count} {visits}: "2 visits" / "1 visit".
-MSG_SENT = "Sent {count} {visits}. They reach the fellow app in about {minutes} minutes."
+MSG_SENT = "Sent {count} {visits}. {they} the fellow app in about {minutes} minutes."
 #: amber, Export All (the archive CSV was saved).
 MSG_NOTHING_NEW = "Saved, nothing new to send."
 #: amber, Send now / Resend a visit (nothing was saved).
@@ -159,8 +159,9 @@ def _plural(count: int, one: str, many: str) -> str:
 
 
 def sent_headline(count: int) -> str:
-    """``Sent 2 visits. They reach the fellow app in about 15 minutes.``"""
-    return MSG_SENT.format(count=count, visits=_plural(count, "visit", "visits"), minutes=DELIVERY_MINUTES)
+    """``Sent 2 visits. They reach ...`` / ``Sent 1 visit. It reaches ...``"""
+    return MSG_SENT.format(count=count, visits=_plural(count, "visit", "visits"),
+                           they=_plural(count, "It reaches", "They reach"), minutes=DELIVERY_MINUTES)
 
 
 def partial_headline(count: int) -> str:
@@ -792,7 +793,10 @@ def _send(plan: SendPlan, settings: TmsSettings, progress: Optional[Progress],
     for base, data_hash, version in plan.adopt:
         if base in state.visits:
             continue
-        state.record(base, data_hash, version, ex.bundle_name(base, version))
+        # Recorded at the current BUNDLE_FORMAT, not 1 as the old exporter did: every bundle on this
+        # computer was made by tms_send (SNBR_TMS_Export never ran here), so a lost state must not
+        # re-send adopted visits once more as a "format upgrade".
+        state.record(base, data_hash, version, ex.bundle_name(base, version), ex.BUNDLE_FORMAT)
         result.adopted.append(base)
         log.info("Recorded %s as already sent (found in the outbox or receipts)", ex.bundle_name(base, version))
     for base in getattr(plan, "_format_current", []):

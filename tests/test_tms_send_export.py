@@ -1072,7 +1072,7 @@ class PlanAndSendTests(SenderTestCase):
         self.settings.start_date = dt.date(2026, 11, 22)
         calls = []
         result = self._send(progress=lambda text, done, total: calls.append((text, done, total)))
-        self.assertEqual(result.headline, "Sent 1 visit. They reach the fellow app in about 15 minutes.")
+        self.assertEqual(result.headline, "Sent 1 visit. It reaches the fellow app in about 15 minutes.")
         self.assertIn(("Building slides for SNBR-197 (1 of 1)…", 0, 1), calls)
         self.assertEqual(calls[-1][1:], (1, 1))
 
@@ -1136,6 +1136,8 @@ class PlanAndSendTests(SenderTestCase):
         self.assertEqual(self._bundles(), before)
         self.assertEqual(self._state()["visits"]["SNBR-196_20261121"]["version"], 1)
         self.assertEqual(self._plan().adopt, [], "adopted once, then known")
+        self.assertEqual(self._state()["visits"]["SNBR-195_20261120"]["format"], ex.BUNDLE_FORMAT)
+        self.assertEqual(self._plan().visits, [], "an adopted visit is not re-sent as a format upgrade")
 
     def test_cleanup_with_receipts_runs_on_every_send(self):
         self._send()
@@ -1483,7 +1485,7 @@ class ResendTests(SenderTestCase):
         self.assertEqual(snd.send_now(self.settings).sent, [])
         first = snd.resend_visit(self.settings, "SNBR-195", dt.date(2026, 10, 10))   # before it, too
         self.assertEqual([s.bundle for s in first.sent], ["SNBR-195_20261010"])
-        self.assertEqual(first.headline, "Sent 1 visit. They reach the fellow app in about 15 minutes.")
+        self.assertEqual(first.headline, "Sent 1 visit. It reaches the fellow app in about 15 minutes.")
         second = snd.resend_visit(self.settings, "AA-SNBR-195", "2026-10-10")
         self.assertEqual([s.bundle for s in second.sent], ["SNBR-195_20261010_v2"])
         (self.receipts / "SNBR-195_20261010_v2.json").write_text("{}")
@@ -1519,7 +1521,7 @@ class MessageTests(unittest.TestCase):
         for n in ("TODO_NOT_SET_UP", "TODO_ARCHIVE", "TODO_VISIT_FAILED", "TODO_VISIT_GAVE_UP", "TODO_SUPPORT"):
             self.assertIn(tms_send.CONTACT_NAME, getattr(snd, n), n)
         self.assertEqual(snd.sent_headline(2), "Sent 2 visits. They reach the fellow app in about 15 minutes.")
-        self.assertEqual(snd.sent_headline(1), "Sent 1 visit. They reach the fellow app in about 15 minutes.")
+        self.assertEqual(snd.sent_headline(1), "Sent 1 visit. It reaches the fellow app in about 15 minutes.")
         self.assertEqual(snd.partial_headline(3), "This data has only 3 participants, so it was not sent.")
         self.assertEqual(SendPlan(problem="x").summary, "x")
 
