@@ -16,6 +16,14 @@ python -m pip install -r requirements.txt
 python -m pip install pyinstaller
 echo.
 
+REM Record the commit this exe is built from (shown in "Copy support report"). Empty when git is not
+REM installed or this is not a git checkout; the app then simply reports an unknown build.
+set "BUILD_COMMIT="
+for /f "delims=" %%i in ('git rev-parse --short HEAD 2^>nul') do set "BUILD_COMMIT=%%i"
+>BUILD_COMMIT.txt echo(%BUILD_COMMIT%
+echo Build commit: %BUILD_COMMIT%
+echo.
+
 echo Running PyInstaller...
 python -m PyInstaller --clean --noconfirm SNBR_TMS_App.spec
 echo.
@@ -31,4 +39,4 @@ if exist "dist\SNBR_TMS_App.exe" (
     exit /b 1
 )
 
-pause
+if not defined NOPAUSE pause

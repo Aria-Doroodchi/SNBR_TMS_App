@@ -65,6 +65,29 @@ def _build_icns() -> str:
 
 APP_ICON = _build_icns()
 
+
+def _build_commit_file() -> list:
+    """Write build_macos/BUILD_COMMIT.txt (``git rev-parse --short HEAD``, empty when git is unavailable)
+    and return the ``datas`` entry that puts it in ``tms_send/`` inside the bundle, where
+    ``tms_send/_v2.py`` ``app_commit()`` looks (``sys._MEIPASS/tms_send``). Shown in the support report."""
+    import subprocess
+
+    commit = ''
+    try:
+        out = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=str(_PROJECT_ROOT),
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0:
+            commit = out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    target = _PROJECT_ROOT / 'build_macos' / 'BUILD_COMMIT.txt'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(commit + '\n', encoding='utf-8')
+    return [(str(target), 'tms_send')]
+
+
+_COMMIT_DATA = _build_commit_file()
+
 a = Analysis(
     [str(_PROJECT_ROOT / 'main.py')],
     pathex=[str(_PROJECT_ROOT)],
@@ -74,7 +97,7 @@ a = Analysis(
         (ctk_path, 'customtkinter/'),
         # Institutional letterhead PNGs used on the report cover page
         (str(_PROJECT_ROOT / 'icons'), 'icons'),
-    ],
+    ] + _COMMIT_DATA,
     hiddenimports=[
         'matplotlib.backends.backend_tkagg',
         'matplotlib.backends.backend_agg',

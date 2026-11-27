@@ -32,6 +32,12 @@ for _dll in ('python3.dll', 'python312.dll', 'python313.dll', 'python314.dll',
     if os.path.isfile(_path):
         _runtime_dlls.append((_path, '.'))
 
+# The commit this exe is built from: build.bat writes BUILD_COMMIT.txt (one line, may be empty) and
+# tms_send/_v2.py app_commit() reads it from tms_send/ inside the bundle (sys._MEIPASS).
+_commit_data = []
+if os.path.isfile('BUILD_COMMIT.txt'):
+    _commit_data.append(('BUILD_COMMIT.txt', 'tms_send'))
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -42,7 +48,7 @@ a = Analysis(
         # Institutional letterhead PNGs for the report cover page, plus
         # icons/logo/ (the app mark) used for the runtime window icon
         ('icons', 'icons'),
-    ],
+    ] + _commit_data,
     hiddenimports=[
         'matplotlib.backends.backend_tkagg',
         'matplotlib.backends.backend_agg',
