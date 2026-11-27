@@ -46,6 +46,7 @@ def test_settings_has_a_new_visit_tab_beside_the_quick_start_one(settings_panel)
 
     assert settings_panel._tabs._name_list == [
         SettingsPanel.TAB_QUICK_START, SettingsPanel.TAB_NEW_VISITS, SettingsPanel.TAB_TMS_RESULTS,
+        SettingsPanel.TAB_FOLDERS,
     ]
     settings_panel.select_tab(SettingsPanel.TAB_NEW_VISITS, "Choose the folders.")
     assert settings_panel._tabs.get() == SettingsPanel.TAB_NEW_VISITS

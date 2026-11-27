@@ -393,16 +393,20 @@ class RedcapPanel(ctk.CTkFrame):
     def refresh(self):
         """Reload saved defaults into the path entries."""
         defaults = self._controller.get_redcap_defaults()
-        if defaults["data_dir"] and not self._data_var.get().strip():
-            self._data_var.set(defaults["data_dir"])
-        if defaults["dict_dir"] and not self._dict_var.get().strip():
-            self._dict_var.set(defaults["dict_dir"])
-        if defaults["template_dir"] and not self._template_var.get().strip():
-            self._template_var.set(defaults["template_dir"])
-        if defaults["export_dir"] and not self._export_var.get().strip():
-            self._export_var.set(defaults["export_dir"])
-        if defaults.get("xlsx_dir") and not self._xlsx_var.get().strip():
-            self._xlsx_var.set(defaults["xlsx_dir"])
+        # A box is only filled when empty, so typed-but-unsaved paths survive; a saved default that has
+        # CHANGED since this page last looked (Settings > Folders edited or cleared it) wins instead.
+        seen = getattr(self, "_seen_defaults", {})
+        for key, var in (
+            ("data_dir", self._data_var), ("dict_dir", self._dict_var),
+            ("template_dir", self._template_var), ("export_dir", self._export_var),
+            ("xlsx_dir", self._xlsx_var),
+        ):
+            saved = defaults.get(key, "")
+            if saved != seen.get(key, ""):
+                var.set(saved)
+            elif saved and not var.get().strip():
+                var.set(saved)
+        self._seen_defaults = dict(defaults)
 
         if self._controller.is_step_skipped(STEP_REDCAP):
             self._status_var.set(
@@ -512,6 +516,7 @@ class RedcapPanel(ctk.CTkFrame):
             to_save["xlsx_dir"] = self._xlsx_var.get().strip()
         if to_save:
             self._controller.save_redcap_defaults(**to_save)
+            self._seen_defaults = self._controller.get_redcap_defaults()
 
         rows = summary.get("rows_changed", 0)
         cells_changed = summary.get("cells_changed", 0)
