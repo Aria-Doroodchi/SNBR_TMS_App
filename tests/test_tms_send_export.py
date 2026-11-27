@@ -174,6 +174,19 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def write_receipt(receipts, bundle_dir, **extra):
+    """A receipt as snbr_core.tms_results writes it (``_receipt_body`` + received_at/by)."""
+    bundle_dir = Path(bundle_dir)
+    body = {"schema": 1, "bundle": bundle_dir.name, "study": "SNBR", "participant_id": "195",
+            "visit_date": "2026-11-20", "version": 1,
+            "manifest_sha256": sha256(bundle_dir / "manifest.json"),
+            "received_at": "2026-11-27T10:00:00", "received_by": "CLINIC-PC"}
+    body.update(extra)
+    path = Path(receipts) / f"{bundle_dir.name}.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
 def bundle_bytes(folder):
     return b"".join(p.read_bytes() for p in sorted(Path(folder).iterdir()))
 
@@ -338,17 +351,26 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(ex.bundle_base_name("SNBR", 195, dt.date(2026, 11, 20)),
                          "SNBR-195_20261120")
 
-    def test_generator_names_the_app_and_only_safe_archive_names(self):
-        g = ex.generator_text("df_20261127101500.csv")
+    def test_generator_names_the_app_and_only_an_archive_saved_in_this_run(self):
+        g = ex.generator_text("df_20261127101500.csv", saved_this_run=True)
         self.assertTrue(g.startswith(f"SNBR_TMS_App tms_send {tms_send.__version__}"), g)
         self.assertTrue(g.endswith(" / archive df_20261127101500.csv"), g)
-        self.assertTrue(ex.generator_text("C:/x/SNBR_MEM_parsed_20261123090000.csv").endswith(
-            "archive SNBR_MEM_parsed_20261123090000.csv"))
-        for unsafe in ("Zelda_Quimby_7654321.csv", "df_Quimby.csv", "notes.csv", "df_20261127101500.csv.bak"):
-            g = ex.generator_text(unsafe)
-            self.assertTrue(g.endswith("archive (other file)"), g)
+        # not written by save_archive in this run (Send now / Resend, or any other file): never named
+        self.assertTrue(ex.generator_text("df_20261127101500.csv").endswith("archive (other file)"))
+        self.assertTrue(ex.generator_text("C:/x/SNBR_MEM_parsed_20261123090000.csv",
+                                          saved_this_run=True).endswith("archive (other file)"))
+        for unsafe in ("Zelda_Quimby_7654321.csv", "df_Quimby.csv", "notes.csv", "df_20261127101500.csv.bak",
+                       "df_12345678901234.csv", "df_20261399101500.csv", "df_7654321000000.csv"):
+            g = ex.generator_text(unsafe, saved_this_run=True)
+            self.assertTrue(g.endswith("archive (other file)"), (unsafe, g))
             self.assertNotIn("Quimby", g)
+            self.assertNotIn("7654321", g)
         self.assertNotIn("archive", ex.generator_text(""))
+        # the log's rule: the app's own names with a real timestamp, else "(other file)"
+        self.assertEqual(ex.log_archive_name("SNBR_MEM_parsed_20261123090000.csv"),
+                         "SNBR_MEM_parsed_20261123090000.csv")
+        self.assertEqual(ex.log_archive_name("df_12345678901234.csv"), "(other file)")
+        self.assertEqual(ex.log_archive_name("Zelda_Quimby.csv"), "(other file)")
 
 
 # ----------------------------------------------------------------------------- slides
@@ -419,7 +441,7 @@ class BundleTests(TmsExportTestCase):
     def test_layout_manifest_and_hashes(self):
         _need_pypdf(self)
         result = ex.export_bundle_result(self.df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H,
-                                         archive_name="df_20261127101500.csv")
+                                         archive_name="df_20261127101500.csv", archive_saved_this_run=True)
         path = result.path
         self.assertEqual(path, self.outbox / "SNBR-195_20261120")
         self.assertEqual(sorted(p.name for p in path.iterdir()),
@@ -435,7 +457,9 @@ class BundleTests(TmsExportTestCase):
         self.assertIn("archive df_20261127101500.csv", m["generator"])
         self.assertEqual(set(m), {"schema", "study", "participant_id", "visit_date", "version", "generated_at",
                                   "generator", "strongest_arm", "cmap_baseline_peak", "cohort", "slides",
-                                  "pdf", "sha256"})
+                                  "pdf", "sha256", "data_hash"})
+        self.assertEqual(m["data_hash"], "%d:%s" % (ex.HASH_SPEC, ex.visit_data_hash(
+            self.df, "SNBR", 195, dt.date(2026, 11, 20))))
         self.assertEqual(m["pdf"], "report.pdf")
         self.assertEqual([s["key"] for s in m["slides"]],
                          ["cmap_table", "munix_table", "profile__t_sici", "t_sici_overall"])
@@ -833,21 +857,23 @@ class DeidentificationTests(TmsExportTestCase):
         path = ex.export_bundle(df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H)
         self.assertNotIn(MRN.encode(), bundle_bytes(path))
 
-    def test_identity_in_the_nerve_site_is_blocked_not_exported(self):
+    def test_identity_in_the_nerve_site_is_shown_as_other_never_drawn(self):
+        # The CMAP report's nerve/site cell is free text: only known words are drawn (S2).
         poisoned = json.dumps([{"nerve_site": f"L Ulnar {NAME} / Wrist", "muscle": "FDI",
                                 "latency_ms": 2.5, "amplitude_mv": 15.1}])
         df = V2H.load_existing_csv(write_archive(self.tmp / "p.csv", synthetic_rows(cmap=poisoned)))
-        with self.assertRaises(ex.IdentityLeak):
-            ex.export_bundle(df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H, forbidden_terms=[NAME])
-        self.assertEqual(list(self.outbox.iterdir()), [], "nothing, not even a .partial folder, is left")
+        res = ex.export_bundle_result(df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H)
+        texts = res.slides[0].texts
+        self.assertIn("Other", texts)
+        self.assertFalse([t for t in texts if "Zelda" in t or "Quimby" in t], texts)
 
     def test_mrn_like_digits_in_text_are_blocked(self):
-        poisoned = json.dumps([{"nerve_site": f"L Ulnar {MRN} / Wrist", "muscle": "FDI",
-                                "latency_ms": 2.5, "amplitude_mv": 15.1}])
-        df = V2H.load_existing_csv(write_archive(self.tmp / "p.csv", synthetic_rows(cmap=poisoned)))
-        with self.assertRaises(ex.IdentityLeak):
-            ex.export_bundle(df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H)
-        self.assertEqual(list(self.outbox.iterdir()), [])
+        # Defence in depth: should a digit run get past the allow-lists into any drawn text (here a
+        # simulated hole in the nerve/site allow-list), the audit still blocks the bundle.
+        with mock.patch.object(ex, "safe_nerve_site", side_effect=lambda v: f"L Ulnar {MRN}"):
+            with self.assertRaises(ex.IdentityLeak):
+                ex.export_bundle(self.df, "SNBR-195", "2026-11-20", self.outbox, v2=V2H)
+        self.assertEqual(list(self.outbox.iterdir()), [], "nothing, not even a .partial folder, is left")
 
     def test_manifest_values_are_still_audited(self):
         # The generator is the only manifest key left out of the text audit (built from safe parts);
@@ -912,7 +938,7 @@ class CleanupTests(unittest.TestCase):
         self._bundle("SNBR-195_20261120")
         self._bundle("SNBR-195_20261120_v2")
         self._bundle("SNBR-196_20261121")
-        (self.rec / "SNBR-195_20261120.json").write_text("{}")
+        write_receipt(self.rec, self.out / "SNBR-195_20261120")
         removed = snd.cleanup_outbox(self.out, self.rec)
         self.assertEqual(removed, ["SNBR-195_20261120"])
         self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["SNBR-195_20261120_v2", "SNBR-196_20261121"])
@@ -920,10 +946,9 @@ class CleanupTests(unittest.TestCase):
 
     def test_receipt_manifest_hash_must_match(self):
         folder = self._bundle("SNBR-195_20261120")
-        (self.rec / "SNBR-195_20261120.json").write_text(json.dumps({"manifest_sha256": "0" * 64}))
+        write_receipt(self.rec, folder, manifest_sha256="0" * 64)
         self.assertEqual(snd.cleanup_outbox(self.out, self.rec), [])
-        (self.rec / "SNBR-195_20261120.json").write_text(
-            json.dumps({"manifest_sha256": sha256(folder / "manifest.json")}))
+        write_receipt(self.rec, folder)
         self.assertEqual(snd.cleanup_outbox(self.out, self.rec), ["SNBR-195_20261120"])
 
     def test_old_bundle_without_receipt_is_deleted_after_30_days(self):
@@ -1106,7 +1131,7 @@ class PlanAndSendTests(SenderTestCase):
 
     def test_delivered_bundle_is_removed_and_not_sent_again(self):
         self._send()
-        (self.receipts / "SNBR-195_20261120.json").write_text("{}")
+        write_receipt(self.receipts, self.outbox / "SNBR-195_20261120")
         result = self._send()
         self.assertEqual(result.removed, ["SNBR-195_20261120"])
         self.assertEqual(result.sent, [], "a delivered, unchanged visit must not be sent again")
@@ -1142,8 +1167,7 @@ class PlanAndSendTests(SenderTestCase):
     def test_cleanup_with_receipts_runs_on_every_send(self):
         self._send()
         for name in ("SNBR-196_20261121", "SNBR-197_20261122"):
-            (self.receipts / f"{name}.json").write_text(
-                json.dumps({"manifest_sha256": sha256(self.outbox / name / "manifest.json")}))
+            write_receipt(self.receipts, self.outbox / name)
         result = self._send()
         self.assertEqual(sorted(result.removed), ["SNBR-196_20261121", "SNBR-197_20261122"])
         self.assertEqual(self._bundles(), ["SNBR-195_20261120"])
@@ -1189,14 +1213,16 @@ class PlanAndSendTests(SenderTestCase):
         self.assertEqual(snd.State().attempts("SNBR-196_20261121", hash196), tms_send.MAX_ATTEMPTS)
         self.assertEqual(self._bundles(), ["SNBR-195_20261120", "SNBR-197_20261122"])
         log_text = snd.log_path().read_text(encoding="utf-8")
-        self.assertIn("Traceback", log_text, "unexpected errors keep their traceback in the log file")
+        # class and place only: a message or a traceback could quote a cell value (S16)
+        self.assertIn("RuntimeError at test_tms_send_export.py:", log_text)
+        self.assertNotIn("Traceback", log_text)
+        self.assertNotIn("boom", log_text)
         self.assertIn("SNBR-196_20261121", log_text)
 
     def test_identity_check_failure_names_the_visit_and_sends_the_others(self):
-        poisoned = json.dumps([{"nerve_site": f"L Ulnar {MRN} / Wrist", "muscle": "FDI",
-                                "latency_ms": 2.5, "amplitude_mv": 15.1}])
-        self._rewrite(synthetic_rows(cmap=poisoned))
-        result = self._send()
+        # only SNBR-195 has a CMAP table: a (simulated) hole in its allow-list blocks that visit only
+        with mock.patch.object(ex, "safe_nerve_site", side_effect=lambda v: f"L Ulnar {MRN}"):
+            result = self._send()
         self.assertEqual([f.visit.base for f in result.failed], ["SNBR-195_20261120"])
         self.assertEqual(self._bundles(), ["SNBR-196_20261121", "SNBR-197_20261122"])
         self.assertTrue(result.headline.startswith("SNBR-195 (20 Nov 2026) could not be sent."))
@@ -1273,7 +1299,8 @@ class PlanAndSendTests(SenderTestCase):
         last = self._state()["last_send"]
         self.assertEqual(last, {"at": "2026-11-27T16:05:09", "archive": "archive.csv", "failed": [],
                                 "visits": ["SNBR-197 (22 Nov 2026)", "SNBR-196 (21 Nov 2026)"]})
-        self.assertEqual(self._state()["archive"], {"file": "archive.csv", "participants": 28})
+        self.assertEqual(self._state()["archive"], {"file": "archive.csv", "participants": 28,
+                                                    "newest": "2026-11-22"})
         self._send(now=when + dt.timedelta(hours=1))
         self.assertEqual(self._state()["last_send"]["visits"], [])
         self.assertEqual(snd.State().last_send["at"], "2026-11-27T17:05:09")
@@ -1288,7 +1315,8 @@ class PlanAndSendTests(SenderTestCase):
                            snd.send_now(settings), snd.resend_visit(settings, "SNBR-195", dt.date(2026, 11, 20))):
                 self.assertEqual((result.level, result.headline, result.what_to_do),
                                  (LEVEL_ERROR, plan.problem, plan.what_to_do))
-            self.assertEqual(snd.plan_for_export_page(settings, self.df).problem, plan.problem)
+            self.assertEqual(snd.plan_for_export_page(settings, self.df).problem,
+                             "TMS results are not set up yet, so nothing will be sent.")
         self.assertEqual(self._bundles(), [])
         self.assertEqual(self._archive_files(), [])
 
@@ -1302,7 +1330,7 @@ class PlanAndSendTests(SenderTestCase):
         self.assertFalse((snd.home_dir() / snd.STATE_NAME).exists())
 
     def test_unwritable_outbox_is_refused(self):
-        with mock.patch.object(snd.os, "access", return_value=False):
+        with mock.patch.object(snd, "is_writable", return_value=False):
             result = self._send()
         self.assertEqual(result.headline, snd.MSG_OUTBOX_UNWRITABLE)
         self.assertEqual(result.what_to_do, snd.TODO_OUTBOX)
@@ -1312,7 +1340,15 @@ class PlanAndSendTests(SenderTestCase):
                 mock.patch.object(snd.State, "save", side_effect=RuntimeError("disk on fire")):
             result = self._send()
         self.assertEqual((result.level, result.what_to_do), (LEVEL_ERROR, snd.TODO_SUPPORT))
-        self.assertIn(result.headline, (snd.MSG_UNEXPECTED, snd.MSG_UNEXPECTED_SOME))
+        self.assertEqual(result.headline, snd.MSG_STATE_UNSAVED)
+        with mock.patch.object(snd, "cleanup_outbox", side_effect=RuntimeError("x")), \
+                mock.patch.object(snd, "_plan_from_frame", side_effect=RuntimeError("y")):
+            result = self._send()
+        self.assertEqual(result.level, LEVEL_ERROR)
+        with mock.patch.object(snd, "_exclusions", side_effect=RuntimeError("z")):
+            result = self._send()
+        self.assertEqual((result.level, result.headline, result.what_to_do),
+                         (LEVEL_ERROR, snd.MSG_UNEXPECTED, snd.TODO_SUPPORT))
 
 
 class ArchiveTests(SenderTestCase):
@@ -1343,7 +1379,8 @@ class ArchiveTests(SenderTestCase):
         self.assertEqual(self._bundles(), ["SNBR-195_20261120", "SNBR-196_20261121", "SNBR-197_20261122"])
         m = json.loads((self.outbox / "SNBR-195_20261120" / "manifest.json").read_text(encoding="utf-8"))
         self.assertTrue(m["generator"].endswith("/ archive df_20261127101500.csv"), m["generator"])
-        self.assertEqual(self._state()["archive"], {"file": "df_20261127101500.csv", "participants": 28})
+        self.assertEqual(self._state()["archive"], {"file": "df_20261127101500.csv", "participants": 28,
+                                                    "newest": "2026-11-22"})
         # the same click again: a new archive file, nothing new to send
         again = snd.export_all_send(self.df, self.settings, now=when)
         self.assertEqual((again.level, again.headline, again.what_to_do), (LEVEL_INFO, "Saved, nothing new to send.", ""))
@@ -1376,7 +1413,7 @@ class ArchiveTests(SenderTestCase):
         self.assertEqual((saved.path, saved.participants, saved.refused),
                          (None, 3, "This data has only 3 participants, so it was not sent."))
         self.assertEqual(snd.plan_for_export_page(self.settings, partial).summary,
-                         "This data has only 3 participants, so it was not sent.")
+                         "This data has only 3 participants, so it will not be sent.")
         one = snd.save_archive(partial[pd.to_numeric(partial["ID"]) == 197], self.settings)
         self.assertEqual(one.refused, "This data has only 1 participant, so it was not sent.")
         self.assertEqual(self._archive_files(), [])
@@ -1386,7 +1423,12 @@ class ArchiveTests(SenderTestCase):
         shrunk = self.df[~((self.df["Study"] == "SNBR") & pd.to_numeric(self.df["ID"]).between(40, 46))]
         self.assertEqual(snd.count_participants(shrunk), 21)   # above 20, below 80% of 28
         result = snd.export_all_send(shrunk, self.settings, now=dt.datetime(2026, 11, 27, 10, 0, 0))
-        self.assertEqual(result.headline, "This data has only 21 participants, so it was not sent.")
+        self.assertEqual(result.headline,
+                         "This data has only 21 participants, far fewer than the 28 used before, so it was not sent.")
+        # the data is otherwise complete: no "Add today's visits", but how to get it accepted
+        self.assertEqual(result.what_to_do, snd.TODO_SHRUNK)
+        self.assertIn("ask Ali Doroodchi to accept it in Settings → TMS Results", result.what_to_do)
+        self.assertNotIn("Add today's visits", result.what_to_do)
         self.assertEqual(self._archive_files(), ["df_20261127090000.csv"])
 
     def test_missing_archive_folder_is_refused(self):
@@ -1409,7 +1451,7 @@ class ArchiveTests(SenderTestCase):
         result = snd.send_now(self.settings)
         self.assertEqual([s.bundle for s in result.sent], ["SNBR-197_20261122"])
         self.assertEqual(self._state()["archive"], {"file": "SNBR_MEM_parsed_20261123090000.csv",
-                                                    "participants": 28})
+                                                    "participants": 28, "newest": "2026-11-22"})
 
     def test_newer_partial_csv_is_skipped_with_one_warning(self):
         full = self._csv("20261110120000", synthetic_rows(), age=2000)
@@ -1458,7 +1500,7 @@ class ArchiveTests(SenderTestCase):
         result = snd.send_now(self.settings)
         self.assertEqual((result.level, result.headline),
                          (LEVEL_ERROR, "No full data file was found in the TMS archive folder, so nothing was sent."))
-        self.assertEqual(snd.plan_for_export_page(self.settings).problem, snd.MSG_NO_ARCHIVE)
+        self.assertEqual(snd.plan_for_export_page(self.settings).problem, snd.MSG_PLAN_NO_DATA)
 
     def test_plan_for_export_page_matches_what_export_all_sends_and_writes_nothing(self):
         preview = snd.plan_for_export_page(self.settings, self.df)
@@ -1472,7 +1514,8 @@ class ArchiveTests(SenderTestCase):
         result = snd.export_all_send(self.df, self.settings, now=dt.datetime(2026, 11, 27, 9, 0, 0))
         self.assertEqual([s.visit.base for s in result.sent], self._bases(preview))
         self.assertEqual(snd.plan_for_export_page(self.settings, self.df).summary, "Nothing new to send")
-        self.assertEqual(snd.plan_for_export_page(self.settings).summary, "Nothing new to send")
+        # without a frame, like Export All: nothing to send (not a preview of the archive folder)
+        self.assertEqual(snd.plan_for_export_page(self.settings).summary, "There is no data to send.")
 
 
 class ResendTests(SenderTestCase):

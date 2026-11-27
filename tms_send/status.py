@@ -8,6 +8,11 @@ because OneDrive is signed out.
 * delivered - ``*.json`` receipts whose mtime is in the last 7 days.
 * last send - ``state.json`` key ``last_send`` = ``{"at": ISO, "visits": [labels], "archive": name}``.
 * failed    - state visits with ``fail_count >= MAX_ATTEMPTS``.
+* expired   - state visits marked ``expired_undelivered`` (their bundle was removed from the outbox after
+              RETENTION_DAYS without a receipt; Resend a visit... sends them again).
+
+``attention_line`` (Welcome page) names, in this order, visits that could not be sent, visits that were
+never delivered and bundles waiting too long; several lines are joined with a newline.
 """
 
 from __future__ import annotations
@@ -26,6 +31,8 @@ from .model import DeliveryStatus, TmsSettings, Visit, WaitingBundle
 ATTENTION_NOT_SET_UP = "TMS results: not set up, see Settings → TMS Results"
 ATTENTION_WAITING = ("TMS results: {count} {visits} waiting for delivery since {since}, "
                      "see Settings → TMS Results")
+ATTENTION_FAILED = "TMS results: {count} {visits} could not be sent, see Settings → TMS Results"
+ATTENTION_EXPIRED = "TMS results: {count} {visits} {were} never delivered, see Settings → TMS Results"
 
 BUNDLE_RE = re.compile(r"^[A-Z]+-\d+_\d{8}(?:_v\d+)?$")
 _BASE_RE = re.compile(r"^([A-Z]+)-(\d+)_(\d{4})(\d{2})(\d{2})")
@@ -58,11 +65,15 @@ def _read_state() -> dict:
     home = _home()
     if home is None:
         return {}
-    try:
-        data = json.loads((home / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    for name in ("state.json", "state.json.bak"):          # the .bak: the previous good copy
+        try:
+            data = json.loads((home / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            continue
+        return data if isinstance(data, dict) else {}
+    return {}
 
 
 def _parse_when(value) -> Optional[dt.datetime]:
@@ -152,22 +163,35 @@ def delivery_status(settings: TmsSettings, now: Optional[dt.datetime] = None) ->
                 failures = 0
             if failures >= MAX_ATTEMPTS:
                 status.failed.append(label_for_base(str(base)))
+            if isinstance(entry, dict) and entry.get("expired_undelivered"):
+                status.expired.append(label_for_base(str(base)))
     return status
 
 
+def _visits(count: int) -> str:
+    return "visit" if count == 1 else "visits"
+
+
 def attention_line(settings: TmsSettings, now: Optional[dt.datetime] = None) -> Optional[str]:
-    """Welcome page line, only when something needs attention:
-    "TMS results: 2 visits waiting for delivery since 25 Nov, see Settings → TMS Results" (a bundle
-    waiting > WAITING_WARN_DAYS) or "TMS results: not set up, see Settings → TMS Results"
-    (not configured). None otherwise."""
+    """Welcome page line(s), only when something needs attention (newline-joined, in this order):
+    "TMS results: 1 visit could not be sent, see Settings → TMS Results" (a visit that failed
+    MAX_ATTEMPTS times), "TMS results: 2 visits were never delivered, see Settings → TMS Results" (bundles
+    removed after RETENTION_DAYS without a receipt), "TMS results: 2 visits waiting for delivery since
+    25 Nov, see Settings → TMS Results" (a bundle waiting > WAITING_WARN_DAYS); or "TMS results: not set
+    up, see Settings → TMS Results" (not configured). None otherwise."""
     now = now or dt.datetime.now()
     if not settings.configured:
         return ATTENTION_NOT_SET_UP
-    waiting = _waiting(settings.outbox_dir, settings.receipts_dir, now)
-    oldest = max((w.age_days for w in waiting), default=0.0)
-    if oldest <= WAITING_WARN_DAYS:
-        return None
-    since = now - dt.timedelta(days=oldest)
-    return ATTENTION_WAITING.format(
-        count=len(waiting), visits="visit" if len(waiting) == 1 else "visits",
-        since=f"{since.day} {since:%b}")
+    lines = []
+    st = delivery_status(settings, now)
+    if st.failed:
+        lines.append(ATTENTION_FAILED.format(count=len(st.failed), visits=_visits(len(st.failed))))
+    if st.expired:
+        n = len(st.expired)
+        lines.append(ATTENTION_EXPIRED.format(count=n, visits=_visits(n), were="was" if n == 1 else "were"))
+    oldest = st.oldest_waiting_days
+    if oldest > WAITING_WARN_DAYS:
+        since = now - dt.timedelta(days=oldest)
+        lines.append(ATTENTION_WAITING.format(count=len(st.waiting), visits=_visits(len(st.waiting)),
+                                              since=f"{since.day} {since:%b}"))
+    return "\n".join(lines) if lines else None
