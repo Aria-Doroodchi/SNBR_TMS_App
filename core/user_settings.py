@@ -153,6 +153,18 @@ KEY_EMAIL_SUBJECT = "email_subject"
 KEY_EMAIL_BODY = "email_body"
 KEY_EMAIL_REMEMBER_PASSWORD = "email_remember_password"
 
+# "Send TMS results to the clinic" (tms_send/). Folders are plain strings; the start date is an ISO
+# date (YYYY-MM-DD) that tms_send.settings sets on the first save and never clears; studies is a list.
+# The two booleans are stored as real JSON booleans through ``save_flag`` below, because
+# ``save_defaults`` drops falsy values (a saved False would read back as the default).
+KEY_TMS_SEND_ENABLED = "tms_send_enabled"
+KEY_TMS_ARCHIVE_DIR = "tms_archive_dir"
+KEY_TMS_OUTBOX_DIR = "tms_outbox_dir"
+KEY_TMS_RECEIPTS_DIR = "tms_receipts_dir"
+KEY_TMS_START_DATE = "tms_start_date"
+KEY_TMS_STUDIES = "tms_studies"
+KEY_TMS_FOLDERS_SAVED = "tms_folders_saved"
+
 
 def _read() -> dict:
     if _SETTINGS_FILE.exists():
@@ -222,6 +234,14 @@ def load_defaults() -> dict[str, str]:
         KEY_EMAIL_SUBJECT: raw.get(KEY_EMAIL_SUBJECT, ""),
         KEY_EMAIL_BODY: raw.get(KEY_EMAIL_BODY, ""),
         KEY_EMAIL_REMEMBER_PASSWORD: raw.get(KEY_EMAIL_REMEMBER_PASSWORD, ""),
+        # "" / [] when never saved; tms_send.settings applies the real defaults and validates.
+        KEY_TMS_SEND_ENABLED: raw.get(KEY_TMS_SEND_ENABLED, ""),
+        KEY_TMS_ARCHIVE_DIR: raw.get(KEY_TMS_ARCHIVE_DIR, ""),
+        KEY_TMS_OUTBOX_DIR: raw.get(KEY_TMS_OUTBOX_DIR, ""),
+        KEY_TMS_RECEIPTS_DIR: raw.get(KEY_TMS_RECEIPTS_DIR, ""),
+        KEY_TMS_START_DATE: raw.get(KEY_TMS_START_DATE, ""),
+        KEY_TMS_STUDIES: raw.get(KEY_TMS_STUDIES, []),
+        KEY_TMS_FOLDERS_SAVED: raw.get(KEY_TMS_FOLDERS_SAVED, False),
     }
 
 
@@ -237,6 +257,17 @@ def save_defaults(**kwargs: str) -> None:
             data[key] = value
         else:
             data.pop(key, None)
+    _write(data)
+
+
+def save_flag(key: str, value: bool) -> None:
+    """Store a boolean explicitly, ``False`` included.
+
+    ``save_defaults`` treats any falsy value as "clear this key", so a saved ``False`` would vanish and
+    read back as the setting's default. Use this for settings whose default is True.
+    """
+    data = _read()
+    data[key] = bool(value)
     _write(data)
 
 
